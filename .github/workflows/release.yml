@@ -1,0 +1,448 @@
+name: EasyTouch Open Signed Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to build and sign (e.g. v1.0.0)"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  changelog:
+    name: Changelog & Version Gate
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Validate tag matches Gradle version manifests
+        id: meta
+        env:
+          REF: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${REF#v}"
+          case "$version" in
+            [0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "::error::Tag '$REF' does not look like vX.Y.Z"; exit 1 ;;
+          esac
+
+          app_ver=$(awk -F'"' '/versionName[[:space:]]*=/{print $2; exit}' app/build.gradle.kts)
+          desktop_ver=$(awk -F'"' '/packageVersion[[:space:]]*=/{print $2; exit}' desktop/build.gradle.kts)
+
+          echo "tag=$REF  app=$app_ver  desktop=$desktop_ver"
+          [ "$version" = "$app_ver" ] || { echo "::error::Tag $version != app/build.gradle.kts ($app_ver)"; exit 1; }
+          [ "$version" = "$desktop_ver" ] || { echo "::error::Tag $version != desktop/build.gradle.kts ($desktop_ver)"; exit 1; }
+
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$REF" >> "$GITHUB_OUTPUT"
+
+      - name: Validate changelog section exists
+        env:
+          REF: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          bash scripts/changelog-section.sh "$REF" >/dev/null
+          echo "Changelog section for $REF verified."
+
+  verify:
+    name: Verify (${{ matrix.os }})
+    needs: [changelog]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Run unit tests & desktop compile
+        run: ./gradlew :shared:test :app:testDebugUnitTest :desktop:compileKotlin --no-daemon
+
+  build-sign-android:
+    name: Build & Sign Android APK + AAB
+    needs: [changelog, verify]
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Decode Android release keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          EXPECTED_SHA256: ${{ vars.ANDROID_SIGNING_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          [ -n "$KEYSTORE_B64" ] || { echo "::error::ANDROID_KEYSTORE_B64 secret is missing in 'release' environment"; exit 1; }
+          KEYSTORE_PATH="${RUNNER_TEMP}/easytouch-open-release.jks"
+          printf '%s' "$KEYSTORE_B64" | tr -d '\r\n' | base64 -d > "$KEYSTORE_PATH"
+          chmod 600 "$KEYSTORE_PATH"
+
+          if [ -n "$EXPECTED_SHA256" ]; then
+            ACTUAL_SHA256=$(keytool -list -v -keystore "$KEYSTORE_PATH" -storepass "$STORE_PASSWORD" -alias "$KEY_ALIAS" \
+              | awk '/SHA256:/{print $2; exit}')
+            echo "Android signing cert SHA-256: $ACTUAL_SHA256"
+            if [ "${ACTUAL_SHA256^^}" != "${EXPECTED_SHA256^^}" ]; then
+              echo "::error::Android keystore SHA-256 mismatch! Expected $EXPECTED_SHA256, got $ACTUAL_SHA256"
+              exit 1
+            fi
+          fi
+
+          cat > app/key.properties <<EOF
+          storeFile=${KEYSTORE_PATH}
+          storePassword=${STORE_PASSWORD}
+          keyAlias=${KEY_ALIAS}
+          keyPassword=${KEY_PASSWORD}
+          EOF
+          chmod 600 app/key.properties
+
+      - name: Build signed Android release APK & AAB
+        env:
+          EASYTOUCH_REQUIRE_RELEASE_SIGNING: "true"
+        run: ./gradlew :app:assembleRelease :app:bundleRelease --no-daemon
+
+      - name: Verify APK signature and stage artifacts
+        env:
+          VER: ${{ needs.changelog.outputs.version }}
+          EXPECTED_SHA256: ${{ vars.ANDROID_SIGNING_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          APK_SRC="app/build/outputs/apk/release/app-release.apk"
+          AAB_SRC="app/build/outputs/bundle/release/app-release.aab"
+          APKSIGNER=$(find "${ANDROID_HOME}/build-tools" -name apksigner | sort -V | tail -n 1)
+          "$APKSIGNER" verify --verbose --print-certs "$APK_SRC"
+
+          if [ -n "$EXPECTED_SHA256" ]; then
+            CLEAN_EXPECTED=$(printf '%s' "$EXPECTED_SHA256" | tr -d ':' | tr '[:upper:]' '[:lower:]')
+            "$APKSIGNER" verify --print-certs "$APK_SRC" | grep -qi "$CLEAN_EXPECTED" || {
+              echo "::error::Signed APK certificate digest does not match ANDROID_SIGNING_CERT_SHA256"
+              exit 1
+            }
+          fi
+
+          cp "$APK_SRC" "out/EasyTouchOpen-v${VER}-android-release.apk"
+          cp "$AAB_SRC" "out/EasyTouchOpen-v${VER}-android-release.aab"
+          ls -lh out
+
+      - name: Clean up keystore files
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/easytouch-open-release.jks" app/key.properties
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: signed-android
+          path: out/*
+          if-no-files-found: error
+          retention-days: 1
+
+  build-windows:
+    name: Build Windows x64
+    needs: [changelog, verify]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Build Windows desktop app-image
+        shell: pwsh
+        run: .\gradlew.bat :desktop:createDistributable --no-daemon
+
+      - name: Verify built Windows executable exists
+        shell: pwsh
+        run: |
+          if (-not (Test-Path desktop\build\compose\binaries\main\app\EasyTouchOpen\EasyTouchOpen.exe)) {
+            throw "EasyTouchOpen.exe missing"
+          }
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: unsigned-windows-x64
+          path: desktop/build/compose/binaries/main/app/EasyTouchOpen
+          if-no-files-found: error
+          retention-days: 1
+
+  # Windows Authenticode signing via Azure Artifact Signing using Entra ID OIDC
+  # federated credentials pinned to `environment: release`. Zero long-lived
+  # Azure credentials are stored in GitHub.
+  sign-windows:
+    name: Sign Windows x64 (Authenticode + Installer)
+    needs: [changelog, build-windows]
+    runs-on: windows-latest
+    environment: release
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: unsigned-windows-x64
+          path: bundle
+
+      - name: Stage EasyTouchOpen.exe for Authenticode signing
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force sign-exe, sign-setup, out | Out-Null
+          Copy-Item bundle\EasyTouchOpen.exe sign-exe\EasyTouchOpen.exe
+
+      - name: Azure Login (OIDC)
+        uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Sign EasyTouchOpen.exe (Azure Artifact Signing)
+        uses: Azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_CERT_PROFILE }}
+          files-folder: ${{ github.workspace }}\sign-exe
+          files-folder-filter: exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Verify Authenticode signature and assemble portable ZIP
+        shell: pwsh
+        env:
+          VER: ${{ needs.changelog.outputs.version }}
+        run: |
+          $f = "sign-exe\EasyTouchOpen.exe"
+          $sig = Get-AuthenticodeSignature $f
+          $sig | Format-List Path, Status, StatusMessage, SignerCertificate, TimeStamperCertificate
+          if ($sig.Status -ne 'Valid') { throw "Authenticode status for $f is $($sig.Status)" }
+          if (-not $sig.TimeStamperCertificate) { throw "Signature on $f is not timestamped" }
+          $who = $sig.SignerCertificate.Subject -replace '^CN=([^,]+).*','$1'
+          if ($who -ne 'Xtremission LLC') { throw "$f signed by '$who', expected 'Xtremission LLC'" }
+          Copy-Item -Force $f bundle\EasyTouchOpen.exe
+          Compress-Archive -Path bundle\* -DestinationPath "out\EasyTouchOpen-v${env:VER}-windows-x64.zip" -Force
+
+      - name: Package Velopack Windows Setup.exe
+        shell: pwsh
+        env:
+          VER: ${{ needs.changelog.outputs.version }}
+        run: |
+          dotnet tool install -g vpk
+          $env:PATH += ";$env:USERPROFILE\.dotnet\tools"
+          New-Item -ItemType Directory -Force vpk-out | Out-Null
+          vpk pack `
+            --packId Xtremission.EasyTouchOpen `
+            --packVersion $env:VER `
+            --packDir bundle `
+            --mainExe EasyTouchOpen.exe `
+            --packTitle "EasyTouch Open" `
+            --packAuthors "Xtremission LLC" `
+            --runtime win-x64 `
+            --icon desktop\src\main\resources\icons\app_icon.ico `
+            --outputDir vpk-out
+          if ($LASTEXITCODE -ne 0) { throw "vpk pack failed" }
+          Copy-Item -Force "vpk-out\Xtremission.EasyTouchOpen-win-Setup.exe" "sign-setup\EasyTouchOpen-v${env:VER}-windows-x64-Setup.exe"
+
+      - name: Sign Windows Setup.exe (Azure Artifact Signing)
+        uses: Azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_CERT_PROFILE }}
+          files-folder: ${{ github.workspace }}\sign-setup
+          files-folder-filter: exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Verify signed Setup.exe
+        shell: pwsh
+        env:
+          VER: ${{ needs.changelog.outputs.version }}
+        run: |
+          $setup = "sign-setup\EasyTouchOpen-v${env:VER}-windows-x64-Setup.exe"
+          $sig = Get-AuthenticodeSignature $setup
+          $sig | Format-List Path, Status, StatusMessage, SignerCertificate, TimeStamperCertificate
+          if ($sig.Status -ne 'Valid') { throw "Setup.exe Authenticode status is $($sig.Status)" }
+          if (-not $sig.TimeStamperCertificate) { throw "Setup.exe signature is not timestamped" }
+          $who = $sig.SignerCertificate.Subject -replace '^CN=([^,]+).*','$1'
+          if ($who -ne 'Xtremission LLC') { throw "Setup.exe signed by '$who', expected 'Xtremission LLC'" }
+          Copy-Item -Force $setup "out\EasyTouchOpen-v${env:VER}-windows-x64-Setup.exe"
+          Get-ChildItem out | Select-Object Name, Length
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: signed-windows-x64
+          path: out/*
+          if-no-files-found: error
+          retention-days: 1
+
+  build-macos:
+    name: Build macOS arm64
+    needs: [changelog, verify]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Build macOS app bundle & DMG
+        env:
+          VER: ${{ needs.changelog.outputs.version }}
+        run: |
+          set -euo pipefail
+          ./gradlew :desktop:createDistributable :desktop:packageDmg --no-daemon
+          mkdir -p out
+          APP_BUNDLE="desktop/build/compose/binaries/main/app/EasyTouchOpen.app"
+          codesign --force --deep --sign - "${APP_BUNDLE}"
+          ditto -c -k --sequesterRsrc --keepParent "${APP_BUNDLE}" "out/EasyTouchOpen-v${VER}-macos-arm64.zip"
+          DMG_SRC=$(find desktop/build/compose/binaries/main/dmg -maxdepth 1 -name '*.dmg' | head -n 1)
+          [ -n "$DMG_SRC" ] || { echo "::error::No macOS DMG generated"; exit 1; }
+          cp "$DMG_SRC" "out/EasyTouchOpen-v${VER}-macos-arm64.dmg"
+          ls -lh out
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-arm64
+          path: out/*
+          if-no-files-found: error
+          retention-days: 1
+
+  build-linux:
+    name: Build Linux x64
+    needs: [changelog, verify]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Ensure packaging tools are installed
+        run: sudo apt-get update && sudo apt-get install -y fakeroot binutils
+
+      - name: Build Linux tarball & Debian package
+        env:
+          VER: ${{ needs.changelog.outputs.version }}
+        run: |
+          set -euo pipefail
+          ./gradlew :desktop:createDistributable :desktop:packageDeb --no-daemon
+          mkdir -p out "staging/EasyTouchOpen-v${VER}-linux-x64"
+          APP_DIR=$(find desktop/build/compose/binaries/main/app -mindepth 1 -maxdepth 1 -type d | head -n 1)
+          [ -n "$APP_DIR" ] || { echo "::error::No Linux distributable folder found"; exit 1; }
+          cp -r "${APP_DIR}/." "staging/EasyTouchOpen-v${VER}-linux-x64/"
+          tar -C staging -czf "out/EasyTouchOpen-v${VER}-linux-x64.tar.gz" "EasyTouchOpen-v${VER}-linux-x64"
+          DEB_SRC=$(find desktop/build/compose/binaries/main/deb -maxdepth 1 -name '*.deb' | head -n 1)
+          [ -n "$DEB_SRC" ] || { echo "::error::No Linux DEB generated"; exit 1; }
+          cp "$DEB_SRC" "out/EasyTouchOpen-v${VER}-linux-x64.deb"
+          ls -lh out
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-x64
+          path: out/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish GitHub Release
+    needs: [changelog, sign-windows, build-sign-android, build-linux, build-macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.changelog.outputs.tag }}
+
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: staging
+
+      - name: Assemble release files, SHA256SUMS.txt & release notes
+        env:
+          TAG: ${{ needs.changelog.outputs.tag }}
+          VER: ${{ needs.changelog.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp staging/signed-windows-x64/* dist/
+          cp staging/signed-android/* dist/
+          cp staging/linux-x64/* dist/
+          cp staging/macos-arm64/* dist/
+          (cd dist && sha256sum EasyTouchOpen-* > SHA256SUMS.txt && cat SHA256SUMS.txt)
+
+          {
+            printf '## What'\''s Changed\n\n'
+            bash scripts/changelog-section.sh "$TAG"
+            printf '\n\n## Verifying Signatures & Checksums\n\n'
+            printf -- '- **Windows (Authenticode, Xtremission LLC):** Both `EasyTouchOpen-v%s-windows-x64-Setup.exe` and `EasyTouchOpen.exe` inside `EasyTouchOpen-v%s-windows-x64.zip` are Authenticode-signed and RFC 3161 timestamped via Azure Artifact Signing:\n' "$VER" "$VER"
+            printf '  ```powershell\n  Get-AuthenticodeSignature .\\EasyTouchOpen-v%s-windows-x64-Setup.exe | Format-List Status, SignerCertificate, TimeStamperCertificate\n  ```\n' "$VER"
+            printf -- '- **Android (V1/V2/V3 APK Signature):** Verify `EasyTouchOpen-v%s-android-release.apk`:\n' "$VER"
+            printf '  ```bash\n  apksigner verify --print-certs EasyTouchOpen-v%s-android-release.apk\n  ```\n' "$VER"
+            printf -- '- **SHA-256 Checksums:**\n'
+            printf '  ```bash\n  sha256sum -c SHA256SUMS.txt --ignore-missing\n  ```\n\n'
+            printf 'See [docs/RELEASING.md](docs/RELEASING.md) for full build and signing details. Licensed under the **MIT License**.\n'
+          } > dist/RELEASE_NOTES.md
+          cat dist/RELEASE_NOTES.md
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ needs.changelog.outputs.tag }}
+          name: EasyTouch Open ${{ needs.changelog.outputs.tag }}
+          draft: false
+          body_path: dist/RELEASE_NOTES.md
+          files: |
+            dist/EasyTouchOpen-*
+            dist/SHA256SUMS.txt

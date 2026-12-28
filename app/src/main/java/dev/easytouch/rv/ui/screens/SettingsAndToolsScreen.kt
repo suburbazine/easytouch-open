@@ -1,0 +1,675 @@
+package dev.easytouch.rv.ui.screens
+
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import dev.easytouch.rv.protocol.EasyTouchMode
+import dev.easytouch.rv.protocol.FurnaceFuelType
+import dev.easytouch.rv.protocol.FurnaceProfile
+import dev.easytouch.rv.protocol.FurnaceSystemStyle
+import dev.easytouch.rv.protocol.ZoneConfig
+import dev.easytouch.rv.ui.ThermostatUiState
+import dev.easytouch.rv.ui.ThermostatViewModel
+import dev.easytouch.rv.ui.theme.BleEmerald
+import dev.easytouch.rv.ui.theme.FaultRed
+import kotlin.math.roundToInt
+
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
+@Composable
+fun SettingsAndToolsScreen(
+    state: ThermostatUiState,
+    viewModel: ThermostatViewModel,
+    modifier: Modifier = Modifier,
+) {
+    val prefs = state.preferences
+    val active = state.activeThermostat
+    val status = state.status
+    var showRebootConfirm by remember { mutableStateOf(false) }
+    var showPasscodeDialog by remember { mutableStateOf(false) }
+    var passcodeDraft by remember { mutableStateOf("") }
+
+    var selectedDay by remember { mutableIntStateOf(0) }
+    var wifiSsid by remember { mutableStateOf("") }
+    var wifiPassword by remember { mutableStateOf("") }
+
+    var alertUpper by remember(status?.alertUpperF) { mutableStateOf((status?.alertUpperF ?: 95).toString()) }
+    var alertLower by remember(status?.alertLowerF) { mutableStateOf((status?.alertLowerF ?: 45).toString()) }
+    var alertPush by remember(status?.pushEnabled) { mutableStateOf(status?.pushEnabled ?: false) }
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 14.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        // 1. Furnace Fuel Type & Equipment Profile (Replaces coarse "Gas / Aqua")
+        if (active != null) {
+            val defaultProfile = active.defaultFurnaceProfile
+            Surface(
+                shape = RoundedCornerShape(22.dp),
+                color = MaterialTheme.colorScheme.surface,
+                tonalElevation = 2.dp,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        "Furnace Fuel & Heating Equipment",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        "Micro-Air groups auxiliary heat under generic \"Gas\" or \"Aqua\". Choose your coach's actual fuel and system type to label modes, controls, widgets, and telemetry accurately.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+
+                    Text("Furnace Fuel Type", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                    val fuels = FurnaceFuelType.entries
+                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                        fuels.forEachIndexed { idx, fuel ->
+                            SegmentedButton(
+                                selected = defaultProfile.fuelType == fuel,
+                                onClick = { viewModel.setDefaultFurnaceProfile(fuel, defaultProfile.systemStyle) },
+                                shape = SegmentedButtonDefaults.itemShape(index = idx, count = fuels.size),
+                                icon = {},
+                                label = { Text(fuel.displayName, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            )
+                        }
+                    }
+
+                    Text("Heating System Style", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                    val styles = FurnaceSystemStyle.entries
+                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                        styles.forEachIndexed { idx, style ->
+                            SegmentedButton(
+                                selected = defaultProfile.systemStyle == style,
+                                onClick = { viewModel.setDefaultFurnaceProfile(defaultProfile.fuelType, style) },
+                                shape = SegmentedButtonDefaults.itemShape(index = idx, count = styles.size),
+                                icon = {},
+                                label = { Text(style.suffix, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = "Preview: \"${defaultProfile.fullLabel}\" · \"${defaultProfile.autoLabel}\"",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = BleEmerald,
+                    )
+
+                    // Optional per-zone fuel override when multi-zone
+                    val zoneIds = status?.sortedZoneIds.orEmpty()
+                    if (zoneIds.size > 1) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+                        Text(
+                            "Per-Zone Fuel Overrides (Optional)",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        for (zId in zoneIds) {
+                            val override = active.zoneFurnaceProfiles[zId]
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = active.zoneLabel(zId),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    modifier = Modifier.width(92.dp),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Row(
+                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    FilterChip(
+                                        selected = override == null,
+                                        onClick = { viewModel.setZoneFurnaceProfile(zId, null) },
+                                        label = { Text("Default", style = MaterialTheme.typography.labelSmall) },
+                                    )
+                                    FurnaceFuelType.entries.forEach { fuel ->
+                                        FilterChip(
+                                            selected = override?.fuelType == fuel,
+                                            onClick = {
+                                                viewModel.setZoneFurnaceProfile(
+                                                    zId,
+                                                    FurnaceProfile(fuel, defaultProfile.systemStyle),
+                                                )
+                                            },
+                                            label = { Text(fuel.shortLabel, style = MaterialTheme.typography.labelSmall) },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Hysteresis & Heat-Source Auto-Changeover Controls
+        Surface(
+            shape = RoundedCornerShape(22.dp),
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 2.dp,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    "Hysteresis & Auto-Changeover",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+
+                Text(
+                    "Auto-Mode Heat/Cool Deadband: ${prefs.autoModeDeadbandF}°F",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    "Minimum temperature gap enforced between Auto Heat Min and Auto Cool Max (hardware minimum 2°F).",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Slider(
+                    value = prefs.autoModeDeadbandF.toFloat(),
+                    onValueChange = { viewModel.setAutoModeDeadband(it.roundToInt()) },
+                    valueRange = 2f..8f,
+                    steps = 5,
+                )
+
+                if (active != null) {
+                    val zoneIds = status?.sortedZoneIds?.ifEmpty { listOf(0) } ?: listOf(0)
+                    val prefix = status?.modelPrefix?.ifBlank { active.modelPrefix }.orEmpty()
+                    for (zId in zoneIds) {
+                        val zCfg = state.zoneConfigs[zId]?.takeIf { it.isValid }
+                            ?: ZoneConfig.fallbackFor(zId, prefix)
+                        if (!zCfg.hasHeatPump || !zCfg.hasFurnaceOrAuxHeat) continue
+
+                        val cutCfg = active.autoHeatCutoffFor(zId)
+                        val fuelName = active.furnaceProfileFor(zId).fullLabel
+                        val decision = state.autoHeatDecisions[zId]
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+                        ToggleRow(
+                            title = "${active.zoneLabel(zId)} Outdoor Heat Pump Cutoff",
+                            subtitle = "Automatically switch between Heat Pump and $fuelName based on outdoor temp",
+                            checked = cutCfg.enabled,
+                            onCheckedChange = { enabled ->
+                                viewModel.updateZoneAutoHeatCutoff(zId) { it.copy(enabled = enabled) }
+                            },
+                        )
+
+                        if (cutCfg.enabled) {
+                            Text(
+                                "Cutoff: ${cutCfg.cutoffTempF}°F  ·  Return Hysteresis: +${cutCfg.hysteresisF}°F (back to Heat Pump ≥ ${cutCfg.cutoffTempF + cutCfg.hysteresisF}°F)",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = BleEmerald,
+                            )
+                            Text("Cutoff Temperature (${cutCfg.cutoffTempF}°F)", style = MaterialTheme.typography.labelSmall)
+                            Slider(
+                                value = cutCfg.cutoffTempF.toFloat(),
+                                onValueChange = { v ->
+                                    viewModel.updateZoneAutoHeatCutoff(zId) { it.copy(cutoffTempF = v.roundToInt()) }
+                                },
+                                valueRange = 20f..60f,
+                                steps = 39,
+                            )
+                            Text("Switch-Back Hysteresis (+${cutCfg.hysteresisF}°F)", style = MaterialTheme.typography.labelSmall)
+                            Slider(
+                                value = cutCfg.hysteresisF.toFloat(),
+                                onValueChange = { v ->
+                                    viewModel.updateZoneAutoHeatCutoff(zId) { it.copy(hysteresisF = v.roundToInt()) }
+                                },
+                                valueRange = 1f..8f,
+                                steps = 6,
+                            )
+                            Text("Minimum Dwell Between Switches (${cutCfg.minDwellMinutes} min)", style = MaterialTheme.typography.labelSmall)
+                            Slider(
+                                value = cutCfg.minDwellMinutes.toFloat(),
+                                onValueChange = { v ->
+                                    viewModel.updateZoneAutoHeatCutoff(zId) { it.copy(minDwellMinutes = v.roundToInt()) }
+                                },
+                                valueRange = 5f..60f,
+                                steps = 10,
+                            )
+                            if (decision != null) {
+                                Text(
+                                    text = "Live status: ${decision.reason}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+                Text(
+                    "Wall-Unit Firmware Temperature Gap: EasyTouch's internal cycle gap (Settings → Temperature Gap on the wall display) is not yet confirmed over BLE JSON; real-world observed Cool & Heat cut-in/cut-out gap is measured live under Diagnostics → Cycles & Gap.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+
+        // 3. Display & BLE Coexistence Settings
+        Surface(
+            shape = RoundedCornerShape(22.dp),
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 2.dp,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text("App & Bluetooth Behavior", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+
+                ToggleRow(
+                    title = "Display Celsius (°C)",
+                    subtitle = "Thermostat wire protocol stays native °F",
+                    checked = prefs.useCelsius,
+                    onCheckedChange = { c -> viewModel.updatePreferences { it.copy(useCelsius = c) } },
+                )
+
+                ToggleRow(
+                    title = "Force RV Night Dark Theme",
+                    subtitle = "High-contrast dark UI for nighttime coach use",
+                    checked = prefs.darkThemeOverride == true,
+                    onCheckedChange = { d ->
+                        viewModel.updatePreferences { it.copy(darkThemeOverride = if (d) true else null) }
+                    },
+                )
+
+                ToggleRow(
+                    title = "Polite BLE Release in Background",
+                    subtitle = "Closes the single-central BLE link when backgrounded so Home Assistant or another phone can connect",
+                    checked = prefs.politeBleRelease,
+                    onCheckedChange = { p -> viewModel.updatePreferences { it.copy(politeBleRelease = p) } },
+                )
+
+                if (prefs.politeBleRelease) {
+                    Text(
+                        "Background release delay: ${prefs.politeReleaseGraceSeconds}s",
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                    Slider(
+                        value = prefs.politeReleaseGraceSeconds.toFloat(),
+                        onValueChange = { v ->
+                            viewModel.updatePreferences { it.copy(politeReleaseGraceSeconds = v.roundToInt()) }
+                        },
+                        valueRange = 0f..60f,
+                        steps = 11,
+                    )
+                }
+
+                ToggleRow(
+                    title = "Force WRITE_TYPE_NO_RESPONSE",
+                    subtitle = "Prevents GATT 0x0E prepared-write drops on older/MTU-23 firmware (auto-detected if triggered)",
+                    checked = active?.preferNoResponseWrite == true,
+                    onCheckedChange = viewModel::setAdaptiveNoResponseOverride,
+                )
+
+                OutlinedButton(
+                    onClick = { showPasscodeDialog = true },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Update Saved BLE Passcode")
+                }
+            }
+        }
+
+        // 4. Thermostat Alerts & Clock Sync
+        Surface(
+            shape = RoundedCornerShape(22.dp),
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 2.dp,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text("Clock & Temperature Alerts", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+
+                Button(onClick = viewModel::syncClockNow, modifier = Modifier.fillMaxWidth()) {
+                    Text("Sync Thermostat Clock & Timezone Now")
+                }
+
+                ToggleRow(
+                    title = "Micro-Air Push Alerts",
+                    subtitle = "Alert when RV exceeds high/low limits",
+                    checked = alertPush,
+                    onCheckedChange = { alertPush = it },
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = alertLower,
+                        onValueChange = { alertLower = it.filter(Char::isDigit) },
+                        label = { Text("Low Limit (°F)") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedTextField(
+                        value = alertUpper,
+                        onValueChange = { alertUpper = it.filter(Char::isDigit) },
+                        label = { Text("High Limit (°F)") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                OutlinedButton(
+                    onClick = {
+                        viewModel.saveAlertLimits(
+                            push = alertPush,
+                            upperF = alertUpper.toIntOrNull() ?: 95,
+                            lowerF = alertLower.toIntOrNull() ?: 45,
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Save Alert Limits")
+                }
+            }
+        }
+
+        // 5. Schedule Reader / Toggle Viewer
+        Surface(
+            shape = RoundedCornerShape(22.dp),
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 2.dp,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text("Thermostat Schedule", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                val dayLabels = listOf("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    dayLabels.forEachIndexed { idx, label ->
+                        FilterChip(
+                            selected = selectedDay == idx,
+                            onClick = {
+                                selectedDay = idx
+                                viewModel.loadSchedule(idx)
+                            },
+                            label = {
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    maxLines = 1,
+                                )
+                            },
+                        )
+                    }
+                }
+                Button(
+                    onClick = { viewModel.loadSchedule(selectedDay) },
+                    enabled = !state.scheduleBusy,
+                ) {
+                    if (state.scheduleBusy) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    Text("Load ${dayLabels[selectedDay]} Schedule")
+                }
+
+                state.loadedSchedule?.let { day ->
+                    if (day.events.isEmpty()) {
+                        Text("No events configured for ${dayLabels[day.dayIndex]}.", style = MaterialTheme.typography.bodySmall)
+                    } else {
+                        val fuelProfile = active?.defaultFurnaceProfile ?: FurnaceProfile()
+                        day.events.forEachIndexed { i, ev ->
+                            val modeName = fuelProfile.shortNameFor(EasyTouchMode.fromCode(ev.modeNum))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = String.format("%02d:%02d · %s · %d°/%d°F", ev.hour, ev.minute, modeName, ev.heatSp, ev.coolSp),
+                                    style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(end = 10.dp),
+                                )
+                                Switch(
+                                    checked = ev.enabled,
+                                    onCheckedChange = { enabled ->
+                                        val updated = day.events.toMutableList()
+                                        updated[i] = ev.copy(enabled = enabled)
+                                        viewModel.saveSchedule(day.dayIndex, updated)
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 6. Thermostat Wi-Fi Provisioning (2.4 GHz over BLE)
+        Surface(
+            shape = RoundedCornerShape(22.dp),
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 2.dp,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text("Provision Thermostat Wi-Fi (2.4 GHz)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                Text(
+                    "Scan nearby 2.4 GHz networks from the thermostat over BLE and send credentials directly.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedButton(
+                    onClick = viewModel::scanThermostatWifi,
+                    enabled = !state.wifiScanBusy,
+                ) {
+                    if (state.wifiScanBusy) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    Text("Scan Networks via Thermostat")
+                }
+                if (state.scannedWifiSsids.isNotEmpty()) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(0.dp),
+                    ) {
+                        state.scannedWifiSsids.take(8).forEach { ssid ->
+                            FilterChip(
+                                selected = wifiSsid == ssid,
+                                onClick = { wifiSsid = ssid },
+                                label = {
+                                    Text(
+                                        text = ssid,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                },
+                            )
+                        }
+                    }
+                }
+                OutlinedTextField(
+                    value = wifiSsid,
+                    onValueChange = { wifiSsid = it },
+                    label = { Text("2.4 GHz Network SSID") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = wifiPassword,
+                    onValueChange = { wifiPassword = it },
+                    label = { Text("Wi-Fi Password") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Button(
+                    onClick = { viewModel.provisionThermostatWifi(wifiSsid, wifiPassword) },
+                    enabled = wifiSsid.isNotBlank(),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Send Wi-Fi Credentials to Thermostat")
+                }
+            }
+        }
+
+        // 7. Maintenance Actions
+        Surface(
+            shape = RoundedCornerShape(22.dp),
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 2.dp,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text("Maintenance", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                OutlinedButton(onClick = viewModel::calibrateThermostat, modifier = Modifier.fillMaxWidth()) {
+                    Text("Recalibrate Wall Touchscreen")
+                }
+                Button(
+                    onClick = { showRebootConfirm = true },
+                    colors = ButtonDefaults.buttonColors(containerColor = FaultRed),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Reboot Thermostat")
+                }
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
+    }
+
+    if (showRebootConfirm) {
+        AlertDialog(
+            onDismissRequest = { showRebootConfirm = false },
+            title = { Text("Reboot Thermostat?") },
+            text = { Text("Sends a clean reset command to restart the EasyTouch wall unit. BLE will drop briefly while it reboots.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    showRebootConfirm = false
+                    viewModel.rebootThermostat()
+                }) { Text("Reboot", color = FaultRed) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRebootConfirm = false }) { Text("Cancel") }
+            },
+        )
+    }
+
+    if (showPasscodeDialog) {
+        AlertDialog(
+            onDismissRequest = { showPasscodeDialog = false },
+            title = { Text("Update BLE Passcode") },
+            text = {
+                OutlinedTextField(
+                    value = passcodeDraft,
+                    onValueChange = { passcodeDraft = it },
+                    label = { Text("Micro-Air Password (blank = none)") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    viewModel.updateActiveBlePasscode(passcodeDraft)
+                    passcodeDraft = ""
+                    showPasscodeDialog = false
+                }) { Text("Save") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showPasscodeDialog = false }) { Text("Cancel") }
+            },
+        )
+    }
+}
+
+@Composable
+private fun ToggleRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+            Text(subtitle, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}

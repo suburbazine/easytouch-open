@@ -1,0 +1,6 @@
+<resources>
+    <string name="app_name">EasyTouch Open</string>
+    <string name="widget_name">EasyTouch RV Thermostat</string>
+    <string name="widget_description">Monitor RV indoor temperature and nudge your thermostat setpoint</string>
+    <string name="tile_label">RV Climate</string>
+</resources>

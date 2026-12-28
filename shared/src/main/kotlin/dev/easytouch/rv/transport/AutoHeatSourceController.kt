@@ -1,0 +1,143 @@
+package dev.easytouch.rv.transport
+
+import dev.easytouch.rv.protocol.AutoHeatCutoffConfig
+import dev.easytouch.rv.protocol.EasyTouchConstants
+import dev.easytouch.rv.protocol.EasyTouchMode
+import dev.easytouch.rv.protocol.FurnaceProfile
+import dev.easytouch.rv.protocol.ThermostatStatus
+import dev.easytouch.rv.protocol.ZoneConfig
+import dev.easytouch.rv.protocol.ZoneStatus
+
+enum class HeatSourceTarget { HEAT_PUMP, FURNACE }
+
+data class AutoHeatDecision(
+    val zoneId: Int,
+    val target: HeatSourceTarget,
+    val recommendedModeCode: Int?, // null if no mode change needed
+    val reason: String,
+    val dwellRemainingSec: Long = 0L,
+)
+
+/**
+ * Outdoor-temperature Heat Pump <-> Furnace automatic changeover controller with
+ * configurable cutoff temperature, asymmetric switch-back hysteresis, and minimum dwell time.
+ *
+ * Never shifts user temperature setpoints; only switches between Heat Pump (5 / 10)
+ * and Furnace (4 / 11) when a zone supports both and is actively in a Heat or Auto mode.
+ */
+class AutoHeatSourceController(
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+) {
+    private val lastSwitchMsByZone = mutableMapOf<Int, Long>()
+    private val cachedOutdoorByZone = mutableMapOf<Int, Pair<Int, Long>>()
+
+    fun evaluate(
+        status: ThermostatStatus,
+        zone: ZoneStatus,
+        zoneConfig: ZoneConfig,
+        cutoffConfig: AutoHeatCutoffConfig,
+        furnaceProfile: FurnaceProfile,
+        overrideOutdoorTempF: Double? = null,
+    ): AutoHeatDecision? {
+        if (!cutoffConfig.enabled) return null
+        if (!isZoneEligible(zoneConfig)) {
+            return AutoHeatDecision(
+                zoneId = zone.zoneId,
+                target = HeatSourceTarget.FURNACE,
+                recommendedModeCode = null,
+                reason = "Zone lacks both Heat Pump and ${furnaceProfile.fullLabel}",
+            )
+        }
+
+        val now = clockMs()
+        val outdoor = overrideOutdoorTempF?.toInt() ?: resolveOutdoorTemp(status, zone, now)
+        val cutoff = cutoffConfig.cutoffTempF.coerceIn(20, 60)
+        val hyst = cutoffConfig.hysteresisF.coerceIn(1, 8)
+        val dwellMs = cutoffConfig.minDwellMinutes.coerceIn(1, 120) * 60_000L
+
+        val currentlyFurnace = zone.modeNum == EasyTouchMode.FURNACE.code ||
+            zone.modeNum == EasyTouchMode.AUTO_FURNACE.code
+
+        val (target, reason) = when {
+            outdoor == null -> HeatSourceTarget.FURNACE to "No outdoor reading (safe fallback to ${furnaceProfile.shortLabel})"
+            currentlyFurnace -> {
+                val returnThreshold = cutoff + hyst
+                if (outdoor >= returnThreshold) {
+                    HeatSourceTarget.HEAT_PUMP to "${outdoor}°F outside ≥ ${returnThreshold}°F (${cutoff}°F + ${hyst}°F gap)"
+                } else {
+                    HeatSourceTarget.FURNACE to "${outdoor}°F outside < ${returnThreshold}°F return threshold"
+                }
+            }
+            outdoor > cutoff -> HeatSourceTarget.HEAT_PUMP to "${outdoor}°F outside > ${cutoff}°F cutoff"
+            else -> HeatSourceTarget.FURNACE to "${outdoor}°F outside ≤ ${cutoff}°F cutoff"
+        }
+
+        if (status.systemPower == false) {
+            return AutoHeatDecision(zone.zoneId, target, null, "System off ($reason)")
+        }
+
+        val heatPumpCode = preferredHeatPumpMode(zoneConfig)
+        val desiredMode: Int? = when (zone.modeNum) {
+            EasyTouchMode.FURNACE.code, EasyTouchMode.HEAT_PUMP.code, EasyTouchMode.HEAT_STRIP.code ->
+                if (target == HeatSourceTarget.FURNACE) EasyTouchMode.FURNACE.code else heatPumpCode
+            EasyTouchMode.AUTO_FURNACE.code, EasyTouchMode.AUTO_HEAT_PUMP.code ->
+                if (target == HeatSourceTarget.FURNACE) EasyTouchMode.AUTO_FURNACE.code else EasyTouchMode.AUTO_HEAT_PUMP.code
+            else -> null // Cool / Off / Fan / Dry -> do nothing
+        }
+
+        if (desiredMode == null || desiredMode == zone.modeNum) {
+            return AutoHeatDecision(zone.zoneId, target, null, reason)
+        }
+
+        val lastSwitch = lastSwitchMsByZone[zone.zoneId]
+        if (lastSwitch != null && (now - lastSwitch) < dwellMs) {
+            val remaining = ((dwellMs - (now - lastSwitch)) / 1_000L).coerceAtLeast(1L)
+            return AutoHeatDecision(
+                zoneId = zone.zoneId,
+                target = target,
+                recommendedModeCode = null,
+                reason = "Dwell lock (${remaining}s left): $reason",
+                dwellRemainingSec = remaining,
+            )
+        }
+
+        lastSwitchMsByZone[zone.zoneId] = now
+        return AutoHeatDecision(
+            zoneId = zone.zoneId,
+            target = target,
+            recommendedModeCode = desiredMode,
+            reason = reason,
+        )
+    }
+
+    fun isZoneEligible(config: ZoneConfig): Boolean =
+        EasyTouchMode.FURNACE.code in config.availableModes && preferredHeatPumpMode(config) != null
+
+    fun clearDwell(zoneId: Int) {
+        lastSwitchMsByZone.remove(zoneId)
+    }
+
+    private fun preferredHeatPumpMode(config: ZoneConfig): Int? = when {
+        EasyTouchMode.HEAT_PUMP.code in config.availableModes -> EasyTouchMode.HEAT_PUMP.code
+        EasyTouchMode.HEAT_STRIP.code in config.availableModes -> EasyTouchMode.HEAT_STRIP.code
+        else -> null
+    }
+
+    private fun resolveOutdoorTemp(status: ThermostatStatus, zone: ZoneStatus, nowMs: Long): Int? {
+        val candidate = zone.outsideTempF?.takeIf { EasyTouchConstants.isValidTempF(it) }
+            ?: status.weatherTempF?.takeIf { EasyTouchConstants.isValidTempF(it) }
+        if (candidate != null) {
+            cachedOutdoorByZone[zone.zoneId] = candidate to nowMs
+            return candidate
+        }
+        val cached = cachedOutdoorByZone[zone.zoneId]
+        if (cached != null && (nowMs - cached.second) <= OUTDOOR_STALE_MS) {
+            return cached.first
+        }
+        return null
+    }
+
+    companion object {
+        private const val OUTDOOR_STALE_MS = 10 * 60 * 1_000L
+    }
+}

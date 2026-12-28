@@ -1,0 +1,372 @@
+package dev.easytouch.rv.sensors
+
+import dev.easytouch.rv.protocol.EasyTouchMode
+import dev.easytouch.rv.protocol.FanEncoding
+import dev.easytouch.rv.protocol.ModeCategory
+import dev.easytouch.rv.protocol.ZoneConfig
+import dev.easytouch.rv.protocol.ZoneStatus
+import kotlin.math.roundToInt
+
+enum class VirtualDemandState(val label: String) {
+    INACTIVE("Inactive"),
+    SATISFIED("Holding"),
+    CALLING_COOL("Calling Cool"),
+    CALLING_HEAT("Calling Heat"),
+    STALE_FALLBACK("Sensor Stale (Wall Fallback)"),
+}
+
+data class VirtualZoneSnapshot(
+    val zoneId: Int,
+    val remoteTempF: Double?,
+    val remoteHumidity: Double?,
+    val effectiveTempF: Double?,
+    val exteriorTempF: Double?,
+    val co2Ppm: Int? = null,
+    val radonBqM3: Int? = null,
+    val pressureHpa: Double? = null,
+    val activeGapF: Double,
+    val demandState: VirtualDemandState,
+    val commandedWallSpF: Int?,
+    val dynamicFanLabel: String?,
+    val sensorCount: Int,
+    val isStale: Boolean,
+    val summary: String,
+) {
+    val radonPciL: Double? get() = radonBqM3?.let { it / 37.0 }
+}
+
+data class VirtualControlOutput(
+    val snapshot: VirtualZoneSnapshot,
+    val changesToSend: Map<String, Any> = emptyMap(),
+)
+
+/**
+ * Closed-loop virtual thermostat controller allowing passive BLE environment sensors
+ * to drive EasyTouch RV zones with:
+ *  1. Effective temperature regulation (optional Steadman/Heat-Index humidity compensation)
+ *  2. Exterior-based dynamic hysteresis (wider in mild weather, tighter in extreme heat/cold)
+ *  3. Bounded wall-thermostat setpoint compensation (hard +/-maxWallOffsetF safety clamp)
+ *  4. Dynamic cooling output (staged roof fan modulation based on thermal error & humidity)
+ *  5. Automatic stale-sensor fallback back to the wall thermostat if BT sensors go silent.
+ */
+class VirtualZoneController(
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+) {
+    private val callingByZone = mutableMapOf<Int, Boolean>()
+    private val lastFanStageMsByZone = mutableMapOf<Int, Long>()
+    private val lastCommandMsByZone = mutableMapOf<Int, Long>()
+
+    fun evaluate(
+        zone: ZoneStatus,
+        zoneConfig: ZoneConfig,
+        modelPrefix: String,
+        virtualCfg: ZoneVirtualControlConfig,
+        zoneReadings: List<BtSensorReading>,
+        exteriorTempF: Double?,
+        staleTimeoutMs: Long = 5 * 60_000L,
+    ): VirtualControlOutput {
+        val now = clockMs()
+        val freshReadings = zoneReadings.filter { (now - it.timestampMs) <= staleTimeoutMs && !it.smartHomeDisabledHint }
+        val aggregatedTempF = aggregateTemps(freshReadings, virtualCfg.aggregation)
+        val aggregatedHum = freshReadings.mapNotNull { it.humidityPercent }.takeIf { it.isNotEmpty() }?.average()
+        val aggregatedCo2 = freshReadings.mapNotNull { it.co2Ppm }.maxOrNull()
+        val aggregatedRadon = freshReadings.mapNotNull { it.radonBqM3 }.maxOrNull()
+        val aggregatedPres = freshReadings.mapNotNull { it.pressureHpa }.takeIf { it.isNotEmpty() }?.average()
+        val effTempF = aggregatedTempF?.let {
+            if (virtualCfg.useEffectiveTemp) ThermalMath.effectiveTempF(it, aggregatedHum) else it
+        }
+
+        if (!virtualCfg.enabled) {
+            callingByZone.remove(zone.zoneId)
+            return VirtualControlOutput(
+                snapshot = VirtualZoneSnapshot(
+                    zoneId = zone.zoneId,
+                    remoteTempF = aggregatedTempF,
+                    remoteHumidity = aggregatedHum,
+                    effectiveTempF = effTempF,
+                    exteriorTempF = exteriorTempF,
+                    co2Ppm = aggregatedCo2,
+                    radonBqM3 = aggregatedRadon,
+                    pressureHpa = aggregatedPres,
+                    activeGapF = virtualCfg.mildGapF,
+                    demandState = VirtualDemandState.INACTIVE,
+                    commandedWallSpF = null,
+                    dynamicFanLabel = null,
+                    sensorCount = freshReadings.size,
+                    isStale = zoneReadings.isNotEmpty() && freshReadings.isEmpty(),
+                    summary = "Monitoring only",
+                ),
+            )
+        }
+
+        // Stale-sensor safety fallback: restore true target to wall unit and pause control!
+        if (effTempF == null) {
+            callingByZone.remove(zone.zoneId)
+            val restoreChanges = buildRestoreTargetChanges(zone, virtualCfg)
+            return VirtualControlOutput(
+                snapshot = VirtualZoneSnapshot(
+                    zoneId = zone.zoneId,
+                    remoteTempF = null,
+                    remoteHumidity = aggregatedHum,
+                    effectiveTempF = null,
+                    exteriorTempF = exteriorTempF,
+                    co2Ppm = aggregatedCo2,
+                    radonBqM3 = aggregatedRadon,
+                    pressureHpa = aggregatedPres,
+                    activeGapF = virtualCfg.mildGapF,
+                    demandState = VirtualDemandState.STALE_FALLBACK,
+                    commandedWallSpF = null,
+                    dynamicFanLabel = null,
+                    sensorCount = freshReadings.size,
+                    isStale = true,
+                    summary = if (freshReadings.isNotEmpty()) "Sensor has no temp — wall sensor active" else "BT sensor silent — restored wall target",
+                ),
+                changesToSend = restoreChanges,
+            )
+        }
+
+        val modeCat = zone.mode?.category ?: ModeCategory.OFF
+        if (modeCat == ModeCategory.OFF || modeCat == ModeCategory.FAN) {
+            callingByZone[zone.zoneId] = false
+            return VirtualControlOutput(
+                snapshot = VirtualZoneSnapshot(
+                    zoneId = zone.zoneId,
+                    remoteTempF = aggregatedTempF,
+                    remoteHumidity = aggregatedHum,
+                    effectiveTempF = effTempF,
+                    exteriorTempF = exteriorTempF,
+                    co2Ppm = aggregatedCo2,
+                    radonBqM3 = aggregatedRadon,
+                    pressureHpa = aggregatedPres,
+                    activeGapF = virtualCfg.mildGapF,
+                    demandState = VirtualDemandState.INACTIVE,
+                    commandedWallSpF = null,
+                    dynamicFanLabel = null,
+                    sensorCount = freshReadings.size,
+                    isStale = false,
+                    summary = "Zone is ${zone.mode?.shortName ?: "Off"}",
+                ),
+            )
+        }
+
+        val isCooling = modeCat == ModeCategory.COOL || modeCat == ModeCategory.DRY ||
+            (modeCat == ModeCategory.AUTO && effTempF >= virtualCfg.targetAutoCoolF - 0.5)
+        val isHeating = modeCat == ModeCategory.HEAT ||
+            (modeCat == ModeCategory.AUTO && effTempF <= virtualCfg.targetAutoHeatF + 0.5)
+
+        val targetF = when (modeCat) {
+            ModeCategory.AUTO -> if (isCooling) virtualCfg.targetAutoCoolF else virtualCfg.targetAutoHeatF
+            else -> virtualCfg.targetTempF
+        }
+
+        val dynamicGap = ThermalMath.exteriorAdjustedHysteresisF(
+            targetTempF = targetF.toDouble(),
+            exteriorTempF = exteriorTempF,
+            isCooling = isCooling,
+            mildGapF = virtualCfg.mildGapF,
+            extremeGapF = virtualCfg.extremeGapF,
+            enabled = virtualCfg.exteriorHysteresisEnabled,
+        )
+        val halfGap = dynamicGap / 2.0
+        val wasCalling = callingByZone[zone.zoneId] == true
+
+        val nowCalling: Boolean = when {
+            isCooling -> when {
+                effTempF >= targetF + halfGap -> true
+                effTempF <= targetF - halfGap -> false
+                else -> wasCalling
+            }
+            isHeating -> when {
+                effTempF <= targetF - halfGap -> true
+                effTempF >= targetF + halfGap -> false
+                else -> wasCalling
+            }
+            else -> false
+        }
+        callingByZone[zone.zoneId] = nowCalling
+
+        val wallTemp = zone.insideTempF
+        val maxOff = virtualCfg.maxWallOffsetF.coerceIn(2, 10)
+        val changes = linkedMapOf<String, Any>()
+        var desiredWallSp: Int? = null
+        var dynamicFanLabel: String? = null
+
+        val canSendCommand = (now - (lastCommandMsByZone[zone.zoneId] ?: 0L)) >= MIN_CMD_INTERVAL_MS
+
+        if (isCooling) {
+            val spKey = when (modeCat) {
+                ModeCategory.DRY -> "dry_sp"
+                ModeCategory.AUTO -> "autoCool_sp"
+                else -> "cool_sp"
+            }
+            val currentHwSp = when (modeCat) {
+                ModeCategory.DRY -> zone.drySp
+                ModeCategory.AUTO -> zone.autoCoolSp
+                else -> zone.coolSp
+            }
+            val rawDesired = if (nowCalling) wallTemp - 3 else wallTemp + 3
+            val safeMin = (targetF - maxOff).coerceAtLeast(zoneConfig.minCoolF)
+            val safeMax = (targetF + maxOff).coerceAtMost(zoneConfig.maxCoolF)
+            desiredWallSp = rawDesired.coerceIn(safeMin, safeMax)
+            if (canSendCommand && desiredWallSp != currentHwSp) {
+                changes[spKey] = desiredWallSp
+            }
+
+            // Dynamic Cooling Output: modulate roof fan speed by demand & humidity!
+            if (virtualCfg.dynamicCoolingFan && nowCalling && modeCat != ModeCategory.DRY) {
+                val fanChange = computeDynamicCoolingFan(
+                    zone = zone,
+                    zoneConfig = zoneConfig,
+                    modelPrefix = modelPrefix,
+                    errorF = effTempF - targetF,
+                    exteriorTempF = exteriorTempF,
+                    humidityPercent = aggregatedHum,
+                    nowMs = now,
+                )
+                if (fanChange != null) {
+                    dynamicFanLabel = fanChange.second
+                    if (fanChange.first != null) {
+                        changes.putAll(fanChange.first!!)
+                    }
+                }
+            }
+        } else if (isHeating) {
+            val spKey = if (modeCat == ModeCategory.AUTO) "autoHeat_sp" else "heat_sp"
+            val currentHwSp = if (modeCat == ModeCategory.AUTO) zone.autoHeatSp else zone.heatSp
+            val rawDesired = if (nowCalling) wallTemp + 3 else wallTemp - 3
+            val safeMin = (targetF - maxOff).coerceAtLeast(zoneConfig.minHeatF)
+            val safeMax = (targetF + maxOff).coerceAtMost(zoneConfig.maxHeatF)
+            desiredWallSp = rawDesired.coerceIn(safeMin, safeMax)
+            if (canSendCommand && desiredWallSp != currentHwSp) {
+                changes[spKey] = desiredWallSp
+            }
+        }
+
+        if (changes.isNotEmpty()) {
+            lastCommandMsByZone[zone.zoneId] = now
+        }
+
+        val demandState = when {
+            nowCalling && isCooling -> VirtualDemandState.CALLING_COOL
+            nowCalling && isHeating -> VirtualDemandState.CALLING_HEAT
+            else -> VirtualDemandState.SATISFIED
+        }
+
+        val summary = buildString {
+            append(demandState.label)
+            append(" · Gap ")
+            append(String.format("%.1f°F", dynamicGap))
+            if (desiredWallSp != null) append(" · Wall SP ${desiredWallSp}°F")
+            if (dynamicFanLabel != null) append(" · Fan $dynamicFanLabel")
+        }
+
+        return VirtualControlOutput(
+            snapshot = VirtualZoneSnapshot(
+                zoneId = zone.zoneId,
+                remoteTempF = aggregatedTempF,
+                remoteHumidity = aggregatedHum,
+                effectiveTempF = effTempF,
+                exteriorTempF = exteriorTempF,
+                co2Ppm = aggregatedCo2,
+                radonBqM3 = aggregatedRadon,
+                pressureHpa = aggregatedPres,
+                activeGapF = dynamicGap,
+                demandState = demandState,
+                commandedWallSpF = desiredWallSp,
+                dynamicFanLabel = dynamicFanLabel,
+                sensorCount = freshReadings.size,
+                isStale = false,
+                summary = summary,
+            ),
+            changesToSend = changes,
+        )
+    }
+
+    /**
+     * Modulates cooling blower speed based on thermal demand + outdoor heat load:
+     *  - High load (error >= 3.0°F or extreme sun >= 98°F with error >= 1.5°F) -> High
+     *  - Medium load (error >= 1.2°F) -> Medium (on 3-speed units) or High (2-speed)
+     *  - Maintenance / dehumidify (error < 1.2°F) -> Low (quiet + colder coil = higher latent removal)
+     * Prefers Cycled fan variants when the roof board supports them, else continuous manual speed.
+     */
+    private fun computeDynamicCoolingFan(
+        zone: ZoneStatus,
+        zoneConfig: ZoneConfig,
+        modelPrefix: String,
+        errorF: Double,
+        exteriorTempF: Double?,
+        humidityPercent: Double?,
+        nowMs: Long,
+    ): Pair<Map<String, Any>?, String>? {
+        val fanKey = FanEncoding.fanChangeKeyForMode(zone.modeNum, modelPrefix) ?: return null
+        val fa = zoneConfig.faForMode(zone.modeNum, modelPrefix)
+        if (fa == 0 || (fa and FanEncoding.FA_FIXED_SPEED) != 0) return null
+        val maxSpeeds = (fa and FanEncoding.SPEED_MASK).coerceAtLeast(1)
+        if (maxSpeeds <= 1) return null
+
+        val useCycled = (fa and FanEncoding.FA_ALLOW_CYCLED) != 0
+        val desiredSpeed: Int = when {
+            errorF >= 3.0 || ((exteriorTempF ?: 0.0) >= 98.0 && errorF >= 1.5) -> maxSpeeds
+            errorF >= 1.2 -> if (maxSpeeds >= 3) 2 else maxSpeeds
+            (humidityPercent ?: 0.0) >= 62.0 -> 1 // Low speed maximizes coil dehumidification
+            else -> 1
+        }
+        val rawValue = FanEncoding.sanitizeForWrite(
+            if (useCycled) (FanEncoding.FAN_CYCLED or desiredSpeed) else desiredSpeed,
+        )
+        val label = FanEncoding.describeFanValue(rawValue, maxSpeeds)
+
+        val currentFanRaw = FanEncoding.fanStatusValueForMode(zone, modelPrefix)
+        val dwellOk = (nowMs - (lastFanStageMsByZone[zone.zoneId] ?: 0L)) >= FAN_STAGE_DWELL_MS
+        if (currentFanRaw != null && FanEncoding.sanitizeForWrite(currentFanRaw) == rawValue) {
+            return null to label
+        }
+        return if (dwellOk) {
+            lastFanStageMsByZone[zone.zoneId] = nowMs
+            mapOf(fanKey to rawValue) to label
+        } else {
+            null to label
+        }
+    }
+
+    private fun buildRestoreTargetChanges(
+        zone: ZoneStatus,
+        cfg: ZoneVirtualControlConfig,
+    ): Map<String, Any> = when (zone.mode?.category) {
+        ModeCategory.COOL -> if (zone.coolSp != cfg.targetTempF) mapOf("cool_sp" to cfg.targetTempF) else emptyMap()
+        ModeCategory.HEAT -> if (zone.heatSp != cfg.targetTempF) mapOf("heat_sp" to cfg.targetTempF) else emptyMap()
+        ModeCategory.DRY -> if (zone.drySp != cfg.targetTempF) mapOf("dry_sp" to cfg.targetTempF) else emptyMap()
+        ModeCategory.AUTO -> buildMap {
+            if (zone.autoHeatSp != cfg.targetAutoHeatF) put("autoHeat_sp", cfg.targetAutoHeatF)
+            if (zone.autoCoolSp != cfg.targetAutoCoolF) put("autoCool_sp", cfg.targetAutoCoolF)
+        }
+        else -> emptyMap()
+    }
+
+    fun aggregateTemps(readings: List<BtSensorReading>, mode: MultiSensorAggregation): Double? {
+        val temps = readings.mapNotNull { it.tempF }
+        if (temps.isEmpty()) return null
+        return when (mode) {
+            MultiSensorAggregation.AVERAGE -> temps.average()
+            MultiSensorAggregation.MAX -> temps.max()
+            MultiSensorAggregation.MIN -> temps.min()
+        }
+    }
+
+    fun reset(zoneId: Int? = null) {
+        if (zoneId == null) {
+            callingByZone.clear()
+            lastFanStageMsByZone.clear()
+            lastCommandMsByZone.clear()
+        } else {
+            callingByZone.remove(zoneId)
+            lastFanStageMsByZone.remove(zoneId)
+            lastCommandMsByZone.remove(zoneId)
+        }
+    }
+
+    companion object {
+        private const val MIN_CMD_INTERVAL_MS = 20_000L
+        private const val FAN_STAGE_DWELL_MS = 3 * 60_000L
+    }
+}

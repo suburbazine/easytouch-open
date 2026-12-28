@@ -1,0 +1,8 @@
+<resources>
+    <color name="launch_bg">#0E141B</color>
+    <color name="ic_launcher_bg">#112031</color>
+    <color name="widget_bg">#151F2B</color>
+    <color name="widget_text_primary">#F0F6FC</color>
+    <color name="widget_text_secondary">#9BB0C6</color>
+    <color name="widget_accent">#4CC9F0</color>
+</resources>
