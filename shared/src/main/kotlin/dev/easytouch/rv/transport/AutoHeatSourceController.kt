@@ -7,6 +7,8 @@ import dev.easytouch.rv.protocol.FurnaceProfile
 import dev.easytouch.rv.protocol.ThermostatStatus
 import dev.easytouch.rv.protocol.ZoneConfig
 import dev.easytouch.rv.protocol.ZoneStatus
+import dev.easytouch.rv.sensors.ResolvedOutdoorTemp
+import kotlin.math.roundToInt
 
 enum class HeatSourceTarget { HEAT_PUMP, FURNACE }
 
@@ -38,6 +40,7 @@ class AutoHeatSourceController(
         cutoffConfig: AutoHeatCutoffConfig,
         furnaceProfile: FurnaceProfile,
         overrideOutdoorTempF: Double? = null,
+        outdoorReading: ResolvedOutdoorTemp? = null,
     ): AutoHeatDecision? {
         if (!cutoffConfig.enabled) return null
         if (!isZoneEligible(zoneConfig)) {
@@ -50,26 +53,40 @@ class AutoHeatSourceController(
         }
 
         val now = clockMs()
-        val outdoor = overrideOutdoorTempF?.toInt() ?: resolveOutdoorTemp(status, zone, now)
+        val currentlyFurnace = zone.modeNum == EasyTouchMode.FURNACE.code ||
+            zone.modeNum == EasyTouchMode.AUTO_FURNACE.code
+
+        // Never switch heat sources based on stagnant unpurged wall/roof OAT air!
+        if (outdoorReading != null && outdoorReading.isStagnant && outdoorReading.tempF == null) {
+            val rawLabel = outdoorReading.displayTempF?.let { "${it.roundToInt()}°F " }.orEmpty()
+            return AutoHeatDecision(
+                zoneId = zone.zoneId,
+                target = if (currentlyFurnace) HeatSourceTarget.FURNACE else HeatSourceTarget.HEAT_PUMP,
+                recommendedModeCode = null,
+                reason = "Roof OAT ${rawLabel}is stagnant (zone fan idle) — holding current mode until fan sweep or BT exterior reading",
+            )
+        }
+
+        val outdoor = outdoorReading?.tempF?.roundToInt()
+            ?: overrideOutdoorTempF?.toInt()
+            ?: resolveOutdoorTemp(status, zone, now)
+        val sourceNote = outdoorReading?.badgeLabel?.takeIf { it.isNotBlank() }?.let { " [$it]" }.orEmpty()
         val cutoff = cutoffConfig.cutoffTempF.coerceIn(20, 60)
         val hyst = cutoffConfig.hysteresisF.coerceIn(1, 8)
         val dwellMs = cutoffConfig.minDwellMinutes.coerceIn(1, 120) * 60_000L
 
-        val currentlyFurnace = zone.modeNum == EasyTouchMode.FURNACE.code ||
-            zone.modeNum == EasyTouchMode.AUTO_FURNACE.code
-
         val (target, reason) = when {
-            outdoor == null -> HeatSourceTarget.FURNACE to "No outdoor reading (safe fallback to ${furnaceProfile.shortLabel})"
+            outdoor == null -> HeatSourceTarget.FURNACE to "No verified outdoor reading (safe fallback to ${furnaceProfile.shortLabel})"
             currentlyFurnace -> {
                 val returnThreshold = cutoff + hyst
                 if (outdoor >= returnThreshold) {
-                    HeatSourceTarget.HEAT_PUMP to "${outdoor}°F outside ≥ ${returnThreshold}°F (${cutoff}°F + ${hyst}°F gap)"
+                    HeatSourceTarget.HEAT_PUMP to "${outdoor}°F$sourceNote ≥ ${returnThreshold}°F (${cutoff}°F + ${hyst}°F gap)"
                 } else {
-                    HeatSourceTarget.FURNACE to "${outdoor}°F outside < ${returnThreshold}°F return threshold"
+                    HeatSourceTarget.FURNACE to "${outdoor}°F$sourceNote < ${returnThreshold}°F return threshold"
                 }
             }
-            outdoor > cutoff -> HeatSourceTarget.HEAT_PUMP to "${outdoor}°F outside > ${cutoff}°F cutoff"
-            else -> HeatSourceTarget.FURNACE to "${outdoor}°F outside ≤ ${cutoff}°F cutoff"
+            outdoor > cutoff -> HeatSourceTarget.HEAT_PUMP to "${outdoor}°F$sourceNote > ${cutoff}°F cutoff"
+            else -> HeatSourceTarget.FURNACE to "${outdoor}°F$sourceNote ≤ ${cutoff}°F cutoff"
         }
 
         if (status.systemPower == false) {

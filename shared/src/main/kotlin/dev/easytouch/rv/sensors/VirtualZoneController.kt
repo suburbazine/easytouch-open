@@ -64,6 +64,7 @@ class VirtualZoneController(
         zoneReadings: List<BtSensorReading>,
         exteriorTempF: Double?,
         staleTimeoutMs: Long = 5 * 60_000L,
+        exteriorOatStagnant: Boolean = false,
     ): VirtualControlOutput {
         val now = clockMs()
         val freshReadings = zoneReadings.filter { (now - it.timestampMs) <= staleTimeoutMs && !it.smartHomeDisabledHint }
@@ -256,6 +257,7 @@ class VirtualZoneController(
             append(demandState.label)
             append(" · Gap ")
             append(String.format("%.1f°F", dynamicGap))
+            if (exteriorOatStagnant && virtualCfg.exteriorHysteresisEnabled) append(" (OAT stagnant)")
             if (desiredWallSp != null) append(" · Wall SP ${desiredWallSp}°F")
             if (dynamicFanLabel != null) append(" · Fan $dynamicFanLabel")
         }

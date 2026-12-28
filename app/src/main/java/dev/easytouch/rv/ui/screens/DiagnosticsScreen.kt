@@ -314,6 +314,37 @@ private fun RoofUnitsSection(
                     val modeLabel = fuelProfile?.displayNameFor(zStatus.mode) ?: zStatus.mode?.displayName ?: "Mode ${zStatus.modeNum}"
                     DiagRow("Active Mode / Code", "$modeLabel (mode=${zStatus.modeNum}, act=${zStatus.activityRaw})")
                     DiagRow("Indoor / Outdoor", "${EasyTouchConstants.formatTemperature(zStatus.insideTempF, useC)} / ${EasyTouchConstants.formatTemperature(zStatus.outsideTempF, useC)}")
+                    val oatSnap = state.zoneOatSnapshots[zId]
+                    if (oatSnap != null && (oatSnap.rawOatF != null || oatSnap.verifiedOatF != null || oatSnap.sweepInProgress)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "OAT Sensor Airflow",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Text(
+                                    text = oatSnap.statusSummary,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = when {
+                                        oatSnap.sweepInProgress -> CoolCyan
+                                        oatSnap.isPurgedFresh -> BleEmerald
+                                        else -> WarnGold
+                                    },
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                            if (oatSnap.sweepInProgress) {
+                                OutlinedButton(onClick = viewModel::cancelOatFanSweep) { Text("Stop") }
+                            } else {
+                                OutlinedButton(onClick = { viewModel.triggerOatFanSweep(zId) }) { Text("Sweep Fan") }
+                            }
+                        }
+                    }
                     if (zStatus.isElectricHeatLockout || zStatus.isElectricHeatOverride) {
                         DiagRow(
                             "EH Flags",

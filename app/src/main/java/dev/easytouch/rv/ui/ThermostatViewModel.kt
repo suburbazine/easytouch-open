@@ -27,8 +27,11 @@ import dev.easytouch.rv.sensors.AssignedBtSensor
 import dev.easytouch.rv.sensors.BtSensorReading
 import dev.easytouch.rv.sensors.ClimateAlert
 import dev.easytouch.rv.sensors.DriftAlertConfig
+import dev.easytouch.rv.sensors.OatAirflowConfig
+import dev.easytouch.rv.sensors.ResolvedOutdoorTemp
 import dev.easytouch.rv.sensors.SensorRole
 import dev.easytouch.rv.sensors.VirtualZoneSnapshot
+import dev.easytouch.rv.sensors.ZoneOatSnapshot
 import dev.easytouch.rv.sensors.ZoneVirtualControlConfig
 import dev.easytouch.rv.transport.AutoHeatDecision
 import dev.easytouch.rv.transport.TransportSnapshot
@@ -60,6 +63,8 @@ data class ThermostatUiState(
     val isSensorScannerActive: Boolean = false,
     val virtualZoneSnapshots: Map<Int, VirtualZoneSnapshot> = emptyMap(),
     val activeAlerts: List<ClimateAlert> = emptyList(),
+    val zoneOatSnapshots: Map<Int, ZoneOatSnapshot> = emptyMap(),
+    val resolvedOutdoorByZone: Map<Int, ResolvedOutdoorTemp> = emptyMap(),
     val hasNotificationPermission: Boolean = true,
     val isScanningBle: Boolean = false,
     val discoveredBleDevices: List<DiscoveredEasyTouch> = emptyList(),
@@ -201,6 +206,8 @@ class ThermostatViewModel(application: Application) : AndroidViewModel(applicati
         val sensorScanActive: Boolean,
         val virtuals: Map<Int, VirtualZoneSnapshot>,
         val alerts: List<ClimateAlert>,
+        val zoneOats: Map<Int, ZoneOatSnapshot>,
+        val resolvedOutdoors: Map<Int, ResolvedOutdoorTemp>,
     )
 
     private val telemetryFlow = combine(
@@ -208,7 +215,9 @@ class ThermostatViewModel(application: Application) : AndroidViewModel(applicati
             arbiter.extraDataByZone,
             arbiter.cycleTracker.telemetry,
             arbiter.autoHeatDecisions,
-        ) { a, b, c -> Triple(a, b, c) },
+            arbiter.zoneOatSnapshots,
+            arbiter.resolvedOutdoorByZone,
+        ) { a, b, c, d, e -> arrayOf<Any>(a, b, c, d, e) },
         combine(
             envScanner.readings,
             envScanner.isListening,
@@ -218,9 +227,11 @@ class ThermostatViewModel(application: Application) : AndroidViewModel(applicati
     ) { left, right ->
         @Suppress("UNCHECKED_CAST")
         TelemetryBundle(
-            extraByZone = left.first,
-            cycles = left.second,
-            autoDecisions = left.third,
+            extraByZone = left[0] as Map<Int, ExtraData>,
+            cycles = left[1] as Map<Int, ZoneCycleTelemetry>,
+            autoDecisions = left[2] as Map<Int, AutoHeatDecision>,
+            zoneOats = left[3] as Map<Int, ZoneOatSnapshot>,
+            resolvedOutdoors = left[4] as Map<Int, ResolvedOutdoorTemp>,
             btSensors = right[0] as Map<String, BtSensorReading>,
             sensorScanActive = right[1] as Boolean,
             virtuals = right[2] as Map<Int, VirtualZoneSnapshot>,
@@ -252,6 +263,8 @@ class ThermostatViewModel(application: Application) : AndroidViewModel(applicati
             isSensorScannerActive = tele.sensorScanActive,
             virtualZoneSnapshots = tele.virtuals,
             activeAlerts = tele.alerts,
+            zoneOatSnapshots = tele.zoneOats,
+            resolvedOutdoorByZone = tele.resolvedOutdoors,
             hasNotificationPermission = alertNotifier.hasNotificationPermission(),
             isScanningBle = aux.scanning,
             discoveredBleDevices = aux.discovered,
@@ -297,6 +310,26 @@ class ThermostatViewModel(application: Application) : AndroidViewModel(applicati
 
     fun consumeSnackbar() {
         _snackbar.value = null
+    }
+
+    fun updateOatAirflowConfig(transform: (OatAirflowConfig) -> OatAirflowConfig) {
+        repo.updatePreferences { it.copy(oatAirflowConfig = transform(it.oatAirflowConfig)) }
+        arbiter.reevaluateVirtualZonesNow()
+    }
+
+    fun triggerOatFanSweep(zoneId: Int) {
+        arbiter.requestOatFanSweep(zoneId)
+        _snackbar.value = "Sweeping Zone ${zoneId + 1} fan to flush OAT sensor…"
+    }
+
+    fun triggerOatFanSweepAll() {
+        arbiter.requestOatFanSweepAll()
+        _snackbar.value = "Queued sequential fan sweep across measured zones…"
+    }
+
+    fun cancelOatFanSweep() {
+        arbiter.cancelOatFanSweep()
+        _snackbar.value = "OAT fan sweep canceled; restored prior mode."
     }
 
     // ── Thermostat Controls ─────────────────────────────────────────────────

@@ -1,0 +1,514 @@
+package dev.easytouch.rv.sensors
+
+import dev.easytouch.rv.protocol.EasyTouchConstants
+import dev.easytouch.rv.protocol.EasyTouchMode
+import dev.easytouch.rv.protocol.ExtraData
+import dev.easytouch.rv.protocol.FanEncoding
+import dev.easytouch.rv.protocol.HvacActiveState
+import dev.easytouch.rv.protocol.ZoneConfig
+import dev.easytouch.rv.protocol.ZoneStatus
+import dev.easytouch.rv.protocol.ThermostatStatus
+import kotlinx.serialization.Serializable
+import kotlin.math.roundToInt
+
+/**
+ * Configuration for wall/roof-thermostat Outside Air Temp (OAT) airflow qualification and
+ * optional per-zone fan sweep.
+ *
+ * RV roof/wired OAT sensors sit in housings or plenums that trap stagnant hot (solar-soaked)
+ * or cold air whenever that zone's fan is idle. Air must move across each measured zone's
+ * sensor before its OAT reading is trusted for automated changeover or exterior hysteresis.
+ */
+@Serializable
+data class OatAirflowConfig(
+    val requireAirflowForWallOat: Boolean = true,
+    val minAirflowSeconds: Int = 60,
+    val freshnessTtlMinutes: Int = 20,
+    val autoFanSweepEnabled: Boolean = false,
+    val autoSweepIntervalMinutes: Int = 45,
+    val sweepDurationSeconds: Int = 60,
+)
+
+enum class OutdoorTempSource(val label: String) {
+    BT_EXTERIOR("BT Exterior"),
+    ROOF_OAT_SWEPT("Fan-Swept OAT"),
+    WEATHER_CLOUD("Cloud Weather"),
+    ROOF_OAT_STAGNANT("Stagnant OAT"),
+    NONE("Unavailable"),
+}
+
+data class ZoneOatSnapshot(
+    val zoneId: Int,
+    val rawOatF: Int? = null,
+    val verifiedOatF: Int? = null,
+    val verifiedAtMs: Long? = null,
+    val isAirflowActive: Boolean = false,
+    val airflowElapsedSec: Long = 0L,
+    val requiredAirflowSec: Int = 60,
+    val isPurgedFresh: Boolean = false,
+    val ageMinutes: Int? = null,
+    val sweepInProgress: Boolean = false,
+    val sweepRemainingSec: Long = 0L,
+    val statusSummary: String = "No wired OAT",
+)
+
+data class ResolvedOutdoorTemp(
+    /** Trusted outdoor temp for control logic (null when only stagnant wall/roof OAT exists and guard is enabled). */
+    val tempF: Double? = null,
+    /** Best available display value (may show stagnant raw OAT alongside a stale-air warning badge). */
+    val displayTempF: Double? = null,
+    val source: OutdoorTempSource = OutdoorTempSource.NONE,
+    val isStagnant: Boolean = false,
+    val measuredZoneId: Int? = null,
+    val ageMinutes: Int? = null,
+    val sweepInProgress: Boolean = false,
+    val sweepRemainingSec: Long = 0L,
+    val badgeLabel: String = "",
+)
+
+/**
+ * Tracks per-zone airflow across wall/roof thermostat OAT sensors so stagnant solar-soaked or
+ * cold-pocket readings are never confused with true ambient outdoor temperature.
+ */
+class OatAirflowTracker(
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+) {
+    private data class ZoneTrackState(
+        var rawOatF: Int? = null,
+        var rawUpdatedAtMs: Long? = null,
+        var airflowStartedAtMs: Long? = null,
+        var verifiedOatF: Int? = null,
+        var verifiedAtMs: Long? = null,
+        var airflowActive: Boolean = false,
+    )
+
+    private val lock = Any()
+    private val byZone = linkedMapOf<Int, ZoneTrackState>()
+
+    fun recordStatus(
+        status: ThermostatStatus,
+        config: OatAirflowConfig = OatAirflowConfig(),
+        activeSweepZoneId: Int? = null,
+        activeSweepRemainingSec: Long = 0L,
+    ): Map<Int, ZoneOatSnapshot> = synchronized(lock) {
+        val now = status.receivedAtMs.takeIf { it > 0L } ?: clockMs()
+        val minAirMs = config.minAirflowSeconds.coerceIn(10, 300) * 1_000L
+
+        for ((zoneId, z) in status.zones) {
+            val st = byZone.getOrPut(zoneId) { ZoneTrackState() }
+            val rawOat = z.outsideTempF?.takeIf { EasyTouchConstants.isValidTempF(it) }
+            if (rawOat != null) {
+                st.rawOatF = rawOat
+                st.rawUpdatedAtMs = now
+            }
+
+            val movingAir = isZoneMovingAirOverOat(z, status.systemPower, status.modelPrefix)
+            st.airflowActive = movingAir
+            if (movingAir) {
+                val start = st.airflowStartedAtMs ?: now.also { st.airflowStartedAtMs = it }
+                val elapsedMs = (now - start).coerceAtLeast(0L)
+                if (elapsedMs >= minAirMs && st.rawOatF != null) {
+                    st.verifiedOatF = st.rawOatF
+                    st.verifiedAtMs = now
+                }
+            } else {
+                st.airflowStartedAtMs = null
+            }
+        }
+        snapshotLocked(now, config, activeSweepZoneId, activeSweepRemainingSec)
+    }
+
+    fun recordExtraData(
+        extra: ExtraData,
+        config: OatAirflowConfig = OatAirflowConfig(),
+        activeSweepZoneId: Int? = null,
+        activeSweepRemainingSec: Long = 0L,
+    ): Map<Int, ZoneOatSnapshot> = synchronized(lock) {
+        val now = extra.receivedAtMs.takeIf { it > 0L } ?: clockMs()
+        val oat = extra.outsideAirF?.takeIf { EasyTouchConstants.isValidTempF(it) }
+        if (oat != null) {
+            val st = byZone.getOrPut(extra.zoneId) { ZoneTrackState() }
+            st.rawOatF = oat
+            st.rawUpdatedAtMs = now
+            val minAirMs = config.minAirflowSeconds.coerceIn(10, 300) * 1_000L
+            val start = st.airflowStartedAtMs
+            if (st.airflowActive && start != null && (now - start) >= minAirMs) {
+                st.verifiedOatF = oat
+                st.verifiedAtMs = now
+            }
+        }
+        snapshotLocked(now, config, activeSweepZoneId, activeSweepRemainingSec)
+    }
+
+    fun snapshots(
+        config: OatAirflowConfig = OatAirflowConfig(),
+        activeSweepZoneId: Int? = null,
+        activeSweepRemainingSec: Long = 0L,
+    ): Map<Int, ZoneOatSnapshot> = synchronized(lock) {
+        snapshotLocked(clockMs(), config, activeSweepZoneId, activeSweepRemainingSec)
+    }
+
+    /**
+     * Resolves outdoor temperature for a specific zone with strict preference order:
+     *  1. Fresh Bluetooth Exterior sensor (`SensorRole.EXTERIOR`) — shaded/ambient, never needs fan sweep.
+     *  2. Fan-swept OAT verified on [zoneId] (within freshness TTL).
+     *  3. Micro-Air cloud weather feed (`status.weatherTempF` from `PRM[2]`).
+     *  4. Raw stagnant OAT on [zoneId] (flagged `isStagnant=true`, `tempF=null` when guard is enabled).
+     */
+    fun resolveForZone(
+        zoneId: Int,
+        status: ThermostatStatus?,
+        btExteriorTempF: Double?,
+        config: OatAirflowConfig = OatAirflowConfig(),
+        activeSweepZoneId: Int? = null,
+        activeSweepRemainingSec: Long = 0L,
+    ): ResolvedOutdoorTemp = synchronized(lock) {
+        val now = clockMs()
+        val sweepingThisZone = activeSweepZoneId == zoneId && activeSweepRemainingSec > 0L
+
+        if (btExteriorTempF != null) {
+            return ResolvedOutdoorTemp(
+                tempF = btExteriorTempF,
+                displayTempF = btExteriorTempF,
+                source = OutdoorTempSource.BT_EXTERIOR,
+                isStagnant = false,
+                measuredZoneId = null,
+                badgeLabel = "BT",
+            )
+        }
+
+        val snap = snapshotLocked(now, config, activeSweepZoneId, activeSweepRemainingSec)[zoneId]
+        if (snap != null && snap.isPurgedFresh && snap.verifiedOatF != null) {
+            val badge = when {
+                sweepingThisZone -> "Sweeping ${activeSweepRemainingSec}s"
+                snap.isAirflowActive -> "Swept · Live"
+                snap.ageMinutes != null && snap.ageMinutes > 0 -> "Swept ${snap.ageMinutes}m"
+                else -> "Swept"
+            }
+            return ResolvedOutdoorTemp(
+                tempF = snap.verifiedOatF.toDouble(),
+                displayTempF = snap.verifiedOatF.toDouble(),
+                source = OutdoorTempSource.ROOF_OAT_SWEPT,
+                isStagnant = false,
+                measuredZoneId = zoneId,
+                ageMinutes = snap.ageMinutes,
+                sweepInProgress = sweepingThisZone,
+                sweepRemainingSec = if (sweepingThisZone) activeSweepRemainingSec else 0L,
+                badgeLabel = badge,
+            )
+        }
+
+        val cloudWeather = status?.weatherTempF?.takeIf { EasyTouchConstants.isValidTempF(it) }
+        if (cloudWeather != null) {
+            return ResolvedOutdoorTemp(
+                tempF = cloudWeather.toDouble(),
+                displayTempF = cloudWeather.toDouble(),
+                source = OutdoorTempSource.WEATHER_CLOUD,
+                isStagnant = false,
+                measuredZoneId = null,
+                sweepInProgress = sweepingThisZone,
+                sweepRemainingSec = if (sweepingThisZone) activeSweepRemainingSec else 0L,
+                badgeLabel = if (sweepingThisZone) "Sweeping ${activeSweepRemainingSec}s" else "Weather",
+            )
+        }
+
+        val rawOat = snap?.rawOatF ?: status?.zones?.get(zoneId)?.outsideTempF?.takeIf { EasyTouchConstants.isValidTempF(it) }
+        if (rawOat != null) {
+            val blocked = config.requireAirflowForWallOat
+            val badge = when {
+                sweepingThisZone -> "Sweeping ${activeSweepRemainingSec}s"
+                snap != null && snap.isAirflowActive -> "Purging ${snap.airflowElapsedSec}/${snap.requiredAirflowSec}s"
+                blocked -> "Stale · fan idle"
+                else -> "Roof OAT"
+            }
+            return ResolvedOutdoorTemp(
+                tempF = if (blocked) null else rawOat.toDouble(),
+                displayTempF = rawOat.toDouble(),
+                source = OutdoorTempSource.ROOF_OAT_STAGNANT,
+                isStagnant = blocked,
+                measuredZoneId = zoneId,
+                sweepInProgress = sweepingThisZone,
+                sweepRemainingSec = if (sweepingThisZone) activeSweepRemainingSec else 0L,
+                badgeLabel = badge,
+            )
+        }
+
+        return ResolvedOutdoorTemp(
+            sweepInProgress = sweepingThisZone,
+            sweepRemainingSec = if (sweepingThisZone) activeSweepRemainingSec else 0L,
+            badgeLabel = if (sweepingThisZone) "Sweeping ${activeSweepRemainingSec}s" else "",
+        )
+    }
+
+    fun reset() = synchronized(lock) {
+        byZone.clear()
+    }
+
+    private fun snapshotLocked(
+        now: Long,
+        config: OatAirflowConfig,
+        activeSweepZoneId: Int?,
+        activeSweepRemainingSec: Long,
+    ): Map<Int, ZoneOatSnapshot> {
+        val ttlMs = config.freshnessTtlMinutes.coerceIn(5, 180) * 60_000L
+        val reqSec = config.minAirflowSeconds.coerceIn(10, 300)
+        return byZone.mapValues { (zoneId, st) ->
+            val elapsedSec = if (st.airflowActive && st.airflowStartedAtMs != null) {
+                ((now - st.airflowStartedAtMs!!) / 1_000L).coerceAtLeast(0L)
+            } else 0L
+            val ageMs = st.verifiedAtMs?.let { (now - it).coerceAtLeast(0L) }
+            val fresh = st.verifiedOatF != null && ageMs != null && ageMs <= ttlMs
+            val ageMin = ageMs?.let { (it / 60_000L).toInt() }
+            val sweeping = activeSweepZoneId == zoneId && activeSweepRemainingSec > 0L
+
+            val summary = when {
+                sweeping -> "Sweeping fan (${activeSweepRemainingSec}s left) — flushing sensor"
+                st.rawOatF == null && st.verifiedOatF == null -> "No OAT sensor reported on this zone"
+                fresh && st.isAirflowActive() -> "Verified ${st.verifiedOatF}°F (airflow active)"
+                fresh -> "Verified ${st.verifiedOatF}°F (swept ${ageMin ?: 0}m ago)"
+                st.airflowActive -> "Purging air (${elapsedSec}s/${reqSec}s) · raw ${st.rawOatF}°F"
+                else -> "Stagnant (${st.rawOatF}°F) — fan idle; cycle zone fan to read true OAT"
+            }
+
+            ZoneOatSnapshot(
+                zoneId = zoneId,
+                rawOatF = st.rawOatF,
+                verifiedOatF = st.verifiedOatF,
+                verifiedAtMs = st.verifiedAtMs,
+                isAirflowActive = st.airflowActive,
+                airflowElapsedSec = elapsedSec,
+                requiredAirflowSec = reqSec,
+                isPurgedFresh = fresh,
+                ageMinutes = ageMin,
+                sweepInProgress = sweeping,
+                sweepRemainingSec = if (sweeping) activeSweepRemainingSec else 0L,
+                statusSummary = summary,
+            )
+        }
+    }
+
+    private fun ZoneTrackState.isAirflowActive(): Boolean = airflowActive
+
+    companion object {
+        /**
+         * Determines whether [zone] currently has air actively moving across its rooftop/wired OAT sensor.
+         *
+         * - Cooling, Fan Only, Heat Pump, Heat Strip, and Electric Heat run the zone's roof/unit fan.
+         * - Continuous manual fan (speed > 0 without cycled or auto bits) moves air even on standby.
+         * - Subfloor propane/diesel/hydronic furnace heating (`mode` 3/4/11/13) does NOT spin the rooftop
+         *   fan unless `gasFanRaw` explicitly engages a roof blower speed.
+         */
+        fun isZoneMovingAirOverOat(
+            zone: ZoneStatus,
+            systemPower: Boolean?,
+            modelPrefix: String = "",
+        ): Boolean {
+            if (systemPower == false || zone.modeNum == EasyTouchMode.OFF.code || zone.modeNum == EasyTouchMode.ZONE_OFF.code) {
+                return false
+            }
+            val active = zone.activeState(systemPower)
+            if (active == HvacActiveState.COOLING || active == HvacActiveState.FAN || active == HvacActiveState.OPERATING) {
+                return true
+            }
+            if (active == HvacActiveState.HEATING) {
+                val isSubfloorFurnaceMode = zone.modeNum in setOf(
+                    EasyTouchMode.GAS_HEAT_AQUA.code,
+                    EasyTouchMode.FURNACE.code,
+                    EasyTouchMode.AUTO_FURNACE.code,
+                    EasyTouchMode.GAS_HEAT.code,
+                )
+                if (!isSubfloorFurnaceMode) return true // Heat Pump / Heat Strip / Electric Heat runs roof unit
+                val gasFan = zone.gasFanRaw
+                val hasGasRoofBlower = (gasFan and FanEncoding.SPEED_MASK) > 0 || (gasFan and FanEncoding.FAN_AUTO) != 0
+                if (hasGasRoofBlower) return true
+            }
+            // Check continuous (non-cycled, non-auto) manual fan speed while zone is in Standby
+            val fanRaw = FanEncoding.fanStatusValueForMode(zone, modelPrefix)
+            if (fanRaw != null) {
+                val isContinuousManual = (fanRaw and FanEncoding.SPEED_MASK) > 0 &&
+                    (fanRaw and FanEncoding.FAN_CYCLED) == 0 &&
+                    (fanRaw and FanEncoding.FAN_AUTO) == 0
+                if (isContinuousManual) return true
+            }
+            return false
+        }
+    }
+}
+
+sealed class OatSweepAction {
+    data class StartSweep(
+        val zoneId: Int,
+        val changes: Map<String, Any>,
+        val durationSec: Int,
+    ) : OatSweepAction()
+
+    data class RestoreAfterSweep(
+        val zoneId: Int,
+        val changes: Map<String, Any>,
+        val capturedOatF: Int?,
+    ) : OatSweepAction()
+
+    data class AbortedByUser(val zoneId: Int) : OatSweepAction()
+}
+
+/**
+ * Coordinates safe, single-zone-at-a-time Fan-Only sweeps to flush stagnant air across wall/roof
+ * OAT sensors and restore the exact previous mode & fan state once stabilized.
+ */
+class OatFanSweepCoordinator(
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+) {
+    private data class ActiveSweep(
+        val zoneId: Int,
+        val prevModeNum: Int,
+        val prevFanOnlyRaw: Int,
+        val startedAtMs: Long,
+        val durationSec: Int,
+    )
+
+    private val lock = Any()
+    private var active: ActiveSweep? = null
+    private val manualQueue = ArrayDeque<Int>()
+    private val lastSweepCompletedByZone = mutableMapOf<Int, Long>()
+
+    val activeZoneId: Int? get() = synchronized(lock) { active?.zoneId }
+
+    fun remainingSeconds(): Long = synchronized(lock) {
+        val cur = active ?: return 0L
+        val elapsedSec = ((clockMs() - cur.startedAtMs) / 1_000L).coerceAtLeast(0L)
+        (cur.durationSec - elapsedSec).coerceAtLeast(0L)
+    }
+
+    fun requestSweep(zoneId: Int) = synchronized(lock) {
+        if (active?.zoneId == zoneId) return@synchronized
+        if (zoneId !in manualQueue) manualQueue.addLast(zoneId)
+    }
+
+    fun requestSweepAll(zoneIds: Collection<Int>) = synchronized(lock) {
+        for (z in zoneIds) {
+            if (active?.zoneId != z && z !in manualQueue) {
+                manualQueue.addLast(z)
+            }
+        }
+    }
+
+    fun cancelActive(): OatSweepAction.RestoreAfterSweep? = synchronized(lock) {
+        manualQueue.clear()
+        val cur = active ?: return null
+        active = null
+        OatSweepAction.RestoreAfterSweep(
+            zoneId = cur.zoneId,
+            changes = restoreChangesFor(cur),
+            capturedOatF = null,
+        )
+    }
+
+    fun tick(
+        status: ThermostatStatus,
+        zoneConfigs: Map<Int, ZoneConfig>,
+        modelPrefix: String,
+        oatSnapshots: Map<Int, ZoneOatSnapshot>,
+        config: OatAirflowConfig,
+        hasBtExterior: Boolean,
+    ): OatSweepAction? = synchronized(lock) {
+        val now = clockMs()
+
+        // 1. Progress active sweep
+        val cur = active
+        if (cur != null) {
+            val z = status.zones[cur.zoneId]
+            val elapsedSec = ((now - cur.startedAtMs) / 1_000L).coerceAtLeast(0L)
+
+            // If user changed the zone out of Fan Only after the 15s command settle window, yield immediately
+            if (z != null && elapsedSec >= 15L && z.modeNum != EasyTouchMode.FAN_ONLY.code) {
+                active = null
+                return OatSweepAction.AbortedByUser(cur.zoneId)
+            }
+
+            if (elapsedSec >= cur.durationSec) {
+                active = null
+                lastSweepCompletedByZone[cur.zoneId] = now
+                val captured = oatSnapshots[cur.zoneId]?.verifiedOatF ?: z?.outsideTempF
+                return OatSweepAction.RestoreAfterSweep(
+                    zoneId = cur.zoneId,
+                    changes = restoreChangesFor(cur),
+                    capturedOatF = captured,
+                )
+            }
+            return null
+        }
+
+        // 2. Start next manually requested zone sweep (even if BT exterior exists — user asked explicitly)
+        while (manualQueue.isNotEmpty()) {
+            val zId = manualQueue.removeFirst()
+            val z = status.zones[zId] ?: continue
+            val zCfg = zoneConfigs[zId] ?: ZoneConfig.fallbackFor(zId, modelPrefix)
+            if (EasyTouchMode.FAN_ONLY.code !in zCfg.availableModes) continue
+            return beginSweepLocked(z, zCfg, modelPrefix, config, now)
+        }
+
+        // 3. Optional automated periodic sweep for idle zones with stagnant OAT (only when no BT Exterior)
+        if (!config.autoFanSweepEnabled || hasBtExterior || status.systemPower == false) {
+            return null
+        }
+        val minIntervalMs = config.autoSweepIntervalMinutes.coerceIn(15, 240) * 60_000L
+        for (zId in status.sortedZoneIds) {
+            val z = status.zones[zId] ?: continue
+            val snap = oatSnapshots[zId]
+            val hasRawOat = (snap?.rawOatF ?: z.outsideTempF) != null
+            if (!hasRawOat) continue
+            if (snap?.isPurgedFresh == true || snap?.isAirflowActive == true) continue
+
+            // Never interrupt active cooling/heating/cycle-delay!
+            val state = z.activeState(status.systemPower)
+            if (state != HvacActiveState.STANDBY && state != HvacActiveState.OFF) continue
+
+            val lastDone = lastSweepCompletedByZone[zId]
+            if (lastDone != null && (now - lastDone) < minIntervalMs) continue
+
+            val zCfg = zoneConfigs[zId] ?: ZoneConfig.fallbackFor(zId, modelPrefix)
+            if (EasyTouchMode.FAN_ONLY.code !in zCfg.availableModes) continue
+            return beginSweepLocked(z, zCfg, modelPrefix, config, now)
+        }
+
+        return null
+    }
+
+    private fun beginSweepLocked(
+        z: ZoneStatus,
+        zCfg: ZoneConfig,
+        modelPrefix: String,
+        config: OatAirflowConfig,
+        now: Long,
+    ): OatSweepAction.StartSweep {
+        val durSec = config.sweepDurationSeconds.coerceIn(20, 180)
+        val fanOnlyFa = zCfg.faForMode(EasyTouchMode.FAN_ONLY.code, modelPrefix)
+        val options = FanEncoding.availableOptions(fanOnlyFa)
+        // Pick lowest non-zero manual speed (quietest flush)
+        val lowSpeedRaw = options.firstOrNull { (it.rawValue and FanEncoding.SPEED_MASK) > 0 }?.rawValue ?: 1
+
+        active = ActiveSweep(
+            zoneId = z.zoneId,
+            prevModeNum = z.modeNum,
+            prevFanOnlyRaw = z.fanOnlyRaw,
+            startedAtMs = now,
+            durationSec = durSec,
+        )
+        val changes = linkedMapOf<String, Any>(
+            "mode" to EasyTouchMode.FAN_ONLY.code,
+            "fanOnly" to FanEncoding.sanitizeForWrite(lowSpeedRaw),
+        )
+        return OatSweepAction.StartSweep(zoneId = z.zoneId, changes = changes, durationSec = durSec)
+    }
+
+    private fun restoreChangesFor(sweep: ActiveSweep): Map<String, Any> = linkedMapOf(
+        "mode" to sweep.prevModeNum,
+        "fanOnly" to FanEncoding.sanitizeForWrite(sweep.prevFanOnlyRaw),
+    )
+
+    fun reset() = synchronized(lock) {
+        active = null
+        manualQueue.clear()
+        lastSweepCompletedByZone.clear()
+    }
+}

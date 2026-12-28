@@ -113,6 +113,7 @@ fun DesktopEasyTouchApp(controller: DesktopController) {
     val alerts by controller.activeAlerts.collectAsState()
     val banner by controller.bannerMessage.collectAsState()
     val isSyncing by controller.isSyncing.collectAsState()
+    val resolvedOutdoorByZone by controller.resolvedOutdoorByZone.collectAsState()
 
     var currentTab by remember {
         mutableStateOf(if (thermostats.isEmpty()) DesktopTab.DEVICES else DesktopTab.CONTROL)
@@ -193,11 +194,24 @@ fun DesktopEasyTouchApp(controller: DesktopController) {
                             }
 
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                status?.outdoorTempF?.let { outF ->
+                                val activeOut = resolvedOutdoorByZone[prefs.activeZoneId]
+                                val dispOutF = activeOut?.displayTempF?.roundToInt() ?: status?.outdoorTempF
+                                if (dispOutF != null) {
+                                    val badge = activeOut?.badgeLabel?.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
+                                    val isStale = activeOut?.isStagnant == true
+                                    val isSweeping = activeOut?.sweepInProgress == true
                                     PillChip(
-                                        text = "Outside ${EasyTouchConstants.formatTemperature(outF, prefs.useCelsius)}",
-                                        color = MaterialTheme.colorScheme.surfaceVariant,
-                                        textColor = MaterialTheme.colorScheme.onSurface,
+                                        text = "${if (isStale) "OAT" else "Outside"} ${EasyTouchConstants.formatTemperature(dispOutF, prefs.useCelsius)}$badge",
+                                        color = when {
+                                            isSweeping -> CoolCyan.copy(alpha = 0.2f)
+                                            isStale -> WarnGold.copy(alpha = 0.2f)
+                                            else -> MaterialTheme.colorScheme.surfaceVariant
+                                        },
+                                        textColor = when {
+                                            isSweeping -> CoolCyan
+                                            isStale -> WarnGold
+                                            else -> MaterialTheme.colorScheme.onSurface
+                                        },
                                     )
                                 }
                                 if (isSyncing) {
@@ -1172,6 +1186,7 @@ private fun DiagnosticsScreen(controller: DesktopController) {
     val prefs by controller.preferences.collectAsState()
     val extraByZone by controller.extraDataByZone.collectAsState()
     val cycleMap by controller.cycleTelemetry.collectAsState()
+    val oatByZone by controller.zoneOatSnapshots.collectAsState()
     val logs by controller.logs.collectAsState()
     val clipboard = LocalClipboardManager.current
 
@@ -1180,6 +1195,7 @@ private fun DiagnosticsScreen(controller: DesktopController) {
     val cfg = controller.configFor(zoneId)
     val extra = extraByZone[zoneId]
     val cyc = cycleMap[zoneId]
+    val oatSnap = oatByZone[zoneId]
 
     Column(
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
@@ -1196,6 +1212,29 @@ private fun DiagnosticsScreen(controller: DesktopController) {
                     Text("Limits: Cool ${cfg.minCoolF}..${cfg.maxCoolF}°F · Heat ${cfg.minHeatF}..${cfg.maxHeatF}°F", style = MaterialTheme.typography.bodySmall)
                     Text("Modes: ${cfg.availableModes.sorted().mapNotNull { EasyTouchMode.fromCode(it)?.shortName }.joinToString(", ")}", style = MaterialTheme.typography.bodySmall)
                     Text("Capabilities: Max ${cfg.maxFanSpeeds(activeDev?.modelPrefix.orEmpty())} speeds · Cycled=${cfg.supportsCycledFan()} · FullAuto=${cfg.supportsFullAutoFan()}", style = MaterialTheme.typography.bodySmall)
+                    if (oatSnap != null) {
+                        HorizontalDivider()
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text("OAT Sensor Airflow", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text(
+                                    oatSnap.statusSummary,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = when {
+                                        oatSnap.sweepInProgress -> CoolCyan
+                                        oatSnap.isPurgedFresh -> BleEmerald
+                                        else -> WarnGold
+                                    },
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                            if (oatSnap.sweepInProgress) {
+                                OutlinedButton(onClick = { controller.cancelOatFanSweep() }) { Text("Stop Sweep") }
+                            } else {
+                                OutlinedButton(onClick = { controller.triggerOatFanSweep(zoneId) }) { Text("Sweep Fan") }
+                            }
+                        }
+                    }
                     if (extra != null) {
                         HorizontalDivider()
                         val lines = buildList {
@@ -1270,6 +1309,7 @@ private fun ToolsScreen(controller: DesktopController) {
     val thermostats by controller.thermostats.collectAsState()
     val prefs by controller.preferences.collectAsState()
     val decisions by controller.autoHeatDecisions.collectAsState()
+    val oatByZone by controller.zoneOatSnapshots.collectAsState()
 
     val activeDev = thermostats.firstOrNull { it.id == prefs.activeThermostatId } ?: thermostats.firstOrNull()
     val zoneId = prefs.activeZoneId
@@ -1339,6 +1379,64 @@ private fun ToolsScreen(controller: DesktopController) {
                                 controller.updateAutoHeatCutoff(zoneId, cutoff.copy(minDwellMinutes = it.roundToInt()))
                             }, valueRange = 5f..60f)
                         }
+                    }
+                }
+            }
+        }
+
+        // Wall / Roof OAT Sensor Airflow Guard & Fan Sweep
+        val oatCfg = prefs.oatAirflowConfig
+        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+            Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Wall / Roof OAT Sensor Airflow Guard", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                Text(
+                    "Outside Air Temp sensors connected to the wall/roof thermostat trap stagnant hot (solar-soaked) or cold air whenever a zone is idle. Each measured zone's fan must cycle to move air over its sensor — or assign a shaded BT Exterior sensor in Sensors.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(24.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("Require Fan Airflow for Wall/Roof OAT")
+                        Spacer(Modifier.width(8.dp))
+                        Switch(checked = oatCfg.requireAirflowForWallOat, onCheckedChange = { req ->
+                            controller.updateOatAirflowConfig { it.copy(requireAirflowForWallOat = req) }
+                        })
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("Auto Fan Sweep When OAT Stale")
+                        Spacer(Modifier.width(8.dp))
+                        Switch(checked = oatCfg.autoFanSweepEnabled, onCheckedChange = { auto ->
+                            controller.updateOatAirflowConfig { it.copy(autoFanSweepEnabled = auto) }
+                        })
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Airflow Qualify: ${oatCfg.minAirflowSeconds}s")
+                        Slider(value = oatCfg.minAirflowSeconds.toFloat(), onValueChange = { v ->
+                            controller.updateOatAirflowConfig { it.copy(minAirflowSeconds = (v / 15f).roundToInt() * 15) }
+                        }, valueRange = 15f..120f)
+                    }
+                    Column(Modifier.weight(1f)) {
+                        Text("Freshness TTL: ${oatCfg.freshnessTtlMinutes} min")
+                        Slider(value = oatCfg.freshnessTtlMinutes.toFloat(), onValueChange = { v ->
+                            controller.updateOatAirflowConfig { it.copy(freshnessTtlMinutes = (v / 5f).roundToInt() * 5) }
+                        }, valueRange = 5f..60f)
+                    }
+                    Column(Modifier.weight(1f)) {
+                        Text("Auto Sweep Interval: ${oatCfg.autoSweepIntervalMinutes} min")
+                        Slider(value = oatCfg.autoSweepIntervalMinutes.toFloat(), onValueChange = { v ->
+                            controller.updateOatAirflowConfig { it.copy(autoSweepIntervalMinutes = (v / 15f).roundToInt() * 15) }
+                        }, valueRange = 15f..120f)
+                    }
+                }
+                val anySweeping = oatByZone.values.any { it.sweepInProgress }
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (anySweeping) {
+                        OutlinedButton(onClick = { controller.cancelOatFanSweep() }) { Text("Cancel Fan Sweep") }
+                    } else {
+                        OutlinedButton(onClick = { controller.triggerOatFanSweep(zoneId) }) { Text("Sweep Zone ${zoneId + 1} Fan") }
+                        OutlinedButton(onClick = { controller.triggerOatFanSweepAll() }) { Text("Sweep All Measured Zones") }
                     }
                 }
             }

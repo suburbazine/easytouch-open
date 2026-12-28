@@ -7,6 +7,7 @@ import dev.easytouch.rv.protocol.ThermostatStatus
 import dev.easytouch.rv.protocol.ZoneConfig
 import dev.easytouch.rv.sensors.AssignedBtSensor
 import dev.easytouch.rv.sensors.DriftAlertConfig
+import dev.easytouch.rv.sensors.OatAirflowConfig
 import dev.easytouch.rv.sensors.ZoneVirtualControlConfig
 import kotlinx.serialization.Serializable
 
@@ -74,6 +75,7 @@ data class AppPreferences(
     val autoModeDeadbandF: Int = EasyTouchConstants.AUTO_DEADBAND_F,
     val assignedSensors: List<AssignedBtSensor> = emptyList(),
     val driftAlertConfig: DriftAlertConfig = DriftAlertConfig(),
+    val oatAirflowConfig: OatAirflowConfig = OatAirflowConfig(),
     val activeThermostatId: String? = null,
     val activeZoneId: Int = 0,
     val darkThemeOverride: Boolean? = null,

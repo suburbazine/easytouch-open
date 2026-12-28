@@ -16,9 +16,10 @@ Built from the ground up to fix flaky Bluetooth connections, eliminate slow clou
   - **Persistent mTLS Cloud Auth:** One-time Micro-Air Cognito SRP sign-in mints and encrypts a persistent AWS IoT client certificate locally (Android Keystore on Android, AES-256-GCM `~/.easytouch-open/vault.bin` on Desktop) — no repeated Cognito logins or orphaned certificates on every launch.
 - **Accurate Furnace Fuel Labeling**
   - Customize default and per-zone auxiliary heating as **Propane**, **Diesel**, or **Electric** paired with **Forced-Air Furnace** or **Hydronic (Aqua-Hot / Oasis)** instead of coarse `Gas` / `Aqua` labels.
-- **Roof-Unit Telemetry & Automatic Heat-Source Changeover**
+- **Roof-Unit Telemetry, OAT Airflow Guard & Automatic Heat-Source Changeover**
   - Inspect raw & decoded `CFG` (`MAV`, `SPL`, `FA` fan capability bitmasks) and `ExtraData` (outdoor air temp, inside/outside coil temps, supply voltage, defrost & lockout flags).
   - Real-time observed cut-in/cut-out **hysteresis** and cycle runtime tracker.
+  - **Wall/Roof OAT Airflow Freshness Guard & Per-Zone Fan Sweep:** Because wired/rooftop OAT sensors trap stagnant solar-soaked or cold air while idle, EasyTouch Open tracks per-zone airflow qualification (`minAirflowSeconds` & freshness TTL), refuses to trip Heat Pump ↔ Furnace changeover or dynamic hysteresis on stagnant OAT readings, prioritizes shaded BT Exterior sensors when present, and offers manual or optional periodic Fan-Only sweeps that automatically restore each zone's prior mode.
   - Outdoor-temperature **Heat Pump ↔ Furnace** automatic changeover with cutoff temperature, asymmetric return hysteresis, and minimum dwell protection.
 - **Passive BLE Environment Sensors & Closed-Loop Virtual Zone Control**
   - Listen passively (no pairing required) to **Aranet4 CO₂**, **Aranet Radon (`Rn1`/`Rn+`)**, **Aranet2**, Govee, RuuviTag, BTHome v2 (Shelly BLU), SwitchBot, Xiaomi ATC/PVVX, and Inkbird sensors.

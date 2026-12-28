@@ -22,10 +22,16 @@ import dev.easytouch.rv.sensors.AssignedBtSensor
 import dev.easytouch.rv.sensors.BtSensorReading
 import dev.easytouch.rv.sensors.ClimateAlert
 import dev.easytouch.rv.sensors.DriftAlertConfig
+import dev.easytouch.rv.sensors.OatAirflowConfig
+import dev.easytouch.rv.sensors.OatAirflowTracker
+import dev.easytouch.rv.sensors.OatFanSweepCoordinator
+import dev.easytouch.rv.sensors.OatSweepAction
+import dev.easytouch.rv.sensors.ResolvedOutdoorTemp
 import dev.easytouch.rv.sensors.SensorRole
 import dev.easytouch.rv.sensors.VirtualZoneController
 import dev.easytouch.rv.sensors.VirtualZoneSnapshot
 import dev.easytouch.rv.sensors.ZoneDriftMonitor
+import dev.easytouch.rv.sensors.ZoneOatSnapshot
 import dev.easytouch.rv.sensors.ZoneVirtualControlConfig
 import dev.easytouch.rv.transport.AutoHeatDecision
 import dev.easytouch.rv.transport.AutoHeatSourceController
@@ -66,6 +72,8 @@ class DesktopController(
     private val autoHeatController = AutoHeatSourceController()
     private val virtualZoneController = VirtualZoneController()
     private val driftMonitor = ZoneDriftMonitor()
+    private val oatTracker = OatAirflowTracker()
+    private val oatSweepCoordinator = OatFanSweepCoordinator()
 
     val thermostats: StateFlow<List<SavedThermostat>> = storage.thermostats
     val preferences: StateFlow<AppPreferences> = storage.preferences
@@ -108,6 +116,12 @@ class DesktopController(
 
     private val _activeAlerts = MutableStateFlow<List<ClimateAlert>>(emptyList())
     val activeAlerts: StateFlow<List<ClimateAlert>> = _activeAlerts.asStateFlow()
+
+    private val _zoneOatSnapshots = MutableStateFlow<Map<Int, ZoneOatSnapshot>>(emptyMap())
+    val zoneOatSnapshots: StateFlow<Map<Int, ZoneOatSnapshot>> = _zoneOatSnapshots.asStateFlow()
+
+    private val _resolvedOutdoorByZone = MutableStateFlow<Map<Int, ResolvedOutdoorTemp>>(emptyMap())
+    val resolvedOutdoorByZone: StateFlow<Map<Int, ResolvedOutdoorTemp>> = _resolvedOutdoorByZone.asStateFlow()
 
     private val _discoveredBle = MutableStateFlow<List<DesktopDiscoveredBle>>(emptyList())
     val discoveredBle: StateFlow<List<DesktopDiscoveredBle>> = _discoveredBle.asStateFlow()
@@ -288,6 +302,12 @@ class DesktopController(
         if (coalescer.shouldIgnoreStaleStatus()) return
         _rawStatus.value = st
         cycleTracker.record(st)
+        _zoneOatSnapshots.value = oatTracker.recordStatus(
+            status = st,
+            config = preferences.value.oatAirflowConfig,
+            activeSweepZoneId = oatSweepCoordinator.activeZoneId,
+            activeSweepRemainingSec = oatSweepCoordinator.remainingSeconds(),
+        )
         storage.activeThermostat()?.let { active ->
             storage.updateThermostat(active.id) {
                 it.copy(
@@ -526,6 +546,33 @@ class DesktopController(
         _activeAlerts.value = _activeAlerts.value.filterNot { it.id == alertId }
     }
 
+    fun updateOatAirflowConfig(transform: (OatAirflowConfig) -> OatAirflowConfig) {
+        storage.updatePreferences { it.copy(oatAirflowConfig = transform(it.oatAirflowConfig)) }
+        scope.launch(Dispatchers.IO) { evaluateSmartFeatures() }
+    }
+
+    fun triggerOatFanSweep(zoneId: Int) {
+        oatSweepCoordinator.requestSweep(zoneId)
+        showBanner("Sweeping Zone ${zoneId + 1} fan to flush stagnant OAT air…")
+        scope.launch(Dispatchers.IO) { evaluateSmartFeatures() }
+    }
+
+    fun triggerOatFanSweepAll() {
+        val status = liveStatus.value ?: return
+        oatSweepCoordinator.requestSweepAll(status.sortedZoneIds)
+        showBanner("Queued sequential fan sweep across measured zones…")
+        scope.launch(Dispatchers.IO) { evaluateSmartFeatures() }
+    }
+
+    fun cancelOatFanSweep() {
+        val restore = oatSweepCoordinator.cancelActive()
+        if (restore != null) {
+            enqueueChange(restore.zoneId, restore.changes, immediate = true)
+            showBanner("Canceled OAT fan sweep on Zone ${restore.zoneId + 1}; restored prior mode.")
+        }
+        scope.launch(Dispatchers.IO) { evaluateSmartFeatures() }
+    }
+
     private suspend fun evaluateSmartFeatures() {
         val active = storage.activeThermostat() ?: return
         val status = liveStatus.value ?: return
@@ -533,8 +580,9 @@ class DesktopController(
         val readingsMap = sensorReadings.value
         val now = System.currentTimeMillis()
         val staleMs = prefs.driftAlertConfig.staleSensorMinutes.coerceIn(1, 60) * 60_000L
+        val oatCfg = prefs.oatAirflowConfig
 
-        // Exterior BT sensor overrides thermostat weather temp if fresh
+        // Exterior BT sensor overrides thermostat OAT if fresh (no fan sweep needed)
         val exteriorBtTemps = prefs.assignedSensors
             .filter { it.role == SensorRole.EXTERIOR }
             .mapNotNull { assigned ->
@@ -542,14 +590,55 @@ class DesktopController(
                 if ((now - r.timestampMs) > staleMs) return@mapNotNull null
                 r.tempF?.plus(assigned.tempOffsetF)
             }
-        val exteriorTempF: Double? = exteriorBtTemps.takeIf { it.isNotEmpty() }?.average()
-            ?: status.outdoorTempF?.toDouble()
+        val btExteriorTempF: Double? = exteriorBtTemps.takeIf { it.isNotEmpty() }?.average()
 
+        // Tick per-zone OAT fan sweep state machine
+        val modelPrefix = status.modelPrefix.ifBlank { active.modelPrefix }
+        if (_activeTransport.value != DesktopActiveTransport.NONE) {
+            val action = oatSweepCoordinator.tick(
+                status = status,
+                zoneConfigs = _zoneConfigs.value,
+                modelPrefix = modelPrefix,
+                oatSnapshots = _zoneOatSnapshots.value,
+                config = oatCfg,
+                hasBtExterior = btExteriorTempF != null,
+            )
+            when (action) {
+                is OatSweepAction.StartSweep -> {
+                    logger.i(LogCategory.ARBITER, "Starting ${action.durationSec}s OAT fan sweep on Z${action.zoneId + 1}")
+                    enqueueChange(action.zoneId, action.changes, immediate = true)
+                }
+                is OatSweepAction.RestoreAfterSweep -> {
+                    logger.i(LogCategory.ARBITER, "Completed OAT fan sweep on Z${action.zoneId + 1} (${action.capturedOatF}°F); restoring mode")
+                    enqueueChange(action.zoneId, action.changes, immediate = true)
+                }
+                is OatSweepAction.AbortedByUser -> {
+                    logger.i(LogCategory.ARBITER, "OAT fan sweep on Z${action.zoneId + 1} yielded to manual change")
+                }
+                null -> Unit
+            }
+        }
+
+        val activeSweepZ = oatSweepCoordinator.activeZoneId
+        val sweepRem = oatSweepCoordinator.remainingSeconds()
+        _zoneOatSnapshots.value = oatTracker.snapshots(oatCfg, activeSweepZ, sweepRem)
+
+        val nextResolvedOutdoor = linkedMapOf<Int, ResolvedOutdoorTemp>()
         val nextSnapshots = linkedMapOf<Int, VirtualZoneSnapshot>()
         val nextAutoDecisions = linkedMapOf<Int, AutoHeatDecision>()
         val allAlerts = mutableListOf<ClimateAlert>()
 
         for ((zoneId, zone) in status.zones) {
+            val resolvedOutdoor = oatTracker.resolveForZone(
+                zoneId = zoneId,
+                status = status,
+                btExteriorTempF = btExteriorTempF,
+                config = oatCfg,
+                activeSweepZoneId = activeSweepZ,
+                activeSweepRemainingSec = sweepRem,
+            )
+            nextResolvedOutdoor[zoneId] = resolvedOutdoor
+
             val zCfg = configFor(zoneId)
             val vCfg = active.virtualControlFor(zoneId)
             val assignedForZone = prefs.assignedSensors.filter {
@@ -563,11 +652,12 @@ class DesktopController(
             val vOut = virtualZoneController.evaluate(
                 zone = zone,
                 zoneConfig = zCfg,
-                modelPrefix = status.modelPrefix.ifBlank { active.modelPrefix },
+                modelPrefix = modelPrefix,
                 virtualCfg = vCfg,
                 zoneReadings = zoneReadings,
-                exteriorTempF = exteriorTempF,
+                exteriorTempF = resolvedOutdoor.tempF,
                 staleTimeoutMs = staleMs,
+                exteriorOatStagnant = resolvedOutdoor.isStagnant,
             )
             nextSnapshots[zoneId] = vOut.snapshot
             if (vOut.changesToSend.isNotEmpty() && _activeTransport.value != DesktopActiveTransport.NONE) {
@@ -581,7 +671,7 @@ class DesktopController(
                 zoneConfig = zCfg,
                 cutoffConfig = cutoffCfg,
                 furnaceProfile = active.furnaceProfileFor(zoneId),
-                overrideOutdoorTempF = exteriorTempF,
+                outdoorReading = resolvedOutdoor,
             )
             if (heatDecision != null) {
                 nextAutoDecisions[zoneId] = heatDecision
@@ -613,6 +703,7 @@ class DesktopController(
             )
         }
 
+        _resolvedOutdoorByZone.value = nextResolvedOutdoor
         _virtualSnapshots.value = nextSnapshots
         _autoHeatDecisions.value = nextAutoDecisions
         _activeAlerts.value = allAlerts
@@ -669,6 +760,12 @@ class DesktopController(
             }
             if (extra != null) {
                 _extraDataByZone.value = _extraDataByZone.value + (zoneId to extra)
+                _zoneOatSnapshots.value = oatTracker.recordExtraData(
+                    extra = extra,
+                    config = preferences.value.oatAirflowConfig,
+                    activeSweepZoneId = oatSweepCoordinator.activeZoneId,
+                    activeSweepRemainingSec = oatSweepCoordinator.remainingSeconds(),
+                )
                 showBanner("Refreshed roof-unit ExtraData for Zone ${zoneId + 1}.")
             } else {
                 showBanner("No ExtraData returned for Zone ${zoneId + 1}.")

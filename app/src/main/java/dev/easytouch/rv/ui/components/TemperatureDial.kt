@@ -35,6 +35,7 @@ import dev.easytouch.rv.protocol.HvacActiveState
 import dev.easytouch.rv.protocol.ModeCategory
 import dev.easytouch.rv.protocol.ThermostatStatus
 import dev.easytouch.rv.protocol.ZoneStatus
+import dev.easytouch.rv.sensors.ResolvedOutdoorTemp
 import dev.easytouch.rv.sensors.VirtualZoneSnapshot
 import dev.easytouch.rv.sensors.ZoneVirtualControlConfig
 import dev.easytouch.rv.ui.theme.BleEmerald
@@ -53,6 +54,7 @@ fun TemperatureDialCard(
     furnaceProfile: FurnaceProfile,
     virtualConfig: ZoneVirtualControlConfig? = null,
     virtualSnapshot: VirtualZoneSnapshot? = null,
+    resolvedOutdoor: ResolvedOutdoorTemp? = null,
     useCelsius: Boolean,
     onAdjustSingle: (Int) -> Unit,
     onAdjustAutoHeat: (Int) -> Unit,
@@ -177,13 +179,23 @@ fun TemperatureDialCard(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                val extDouble = virtualSnapshot?.exteriorTempF
-                val outdoor = extDouble?.roundToInt() ?: zone.outsideTempF ?: status.outdoorTempF
-                if (outdoor != null) {
+                val dispOut = resolvedOutdoor?.displayTempF?.roundToInt()
+                    ?: virtualSnapshot?.exteriorTempF?.roundToInt()
+                    ?: zone.outsideTempF
+                    ?: status.outdoorTempF
+                if (dispOut != null) {
+                    val badge = resolvedOutdoor?.badgeLabel?.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
+                    val isStale = resolvedOutdoor?.isStagnant == true
+                    val isSweeping = resolvedOutdoor?.sweepInProgress == true
                     Text(
-                        text = "• Outdoor ${EasyTouchConstants.formatTemperature(outdoor, useCelsius)}",
+                        text = "• ${if (isStale) "OAT" else "Outdoor"} ${EasyTouchConstants.formatTemperature(dispOut, useCelsius)}$badge",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = when {
+                            isSweeping -> CoolCyan
+                            isStale -> WarnGold
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        fontWeight = if (isStale || isSweeping) FontWeight.SemiBold else FontWeight.Normal,
                     )
                 }
                 if (zone.isElectricHeatLockout) {

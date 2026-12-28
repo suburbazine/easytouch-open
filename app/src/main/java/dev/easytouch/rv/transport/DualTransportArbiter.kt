@@ -21,10 +21,15 @@ import dev.easytouch.rv.sensors.BtEnvSensorScanner
 import dev.easytouch.rv.sensors.BtSensorReading
 import dev.easytouch.rv.sensors.ClimateAlert
 import dev.easytouch.rv.sensors.ClimateAlertNotifier
+import dev.easytouch.rv.sensors.OatAirflowTracker
+import dev.easytouch.rv.sensors.OatFanSweepCoordinator
+import dev.easytouch.rv.sensors.OatSweepAction
+import dev.easytouch.rv.sensors.ResolvedOutdoorTemp
 import dev.easytouch.rv.sensors.SensorRole
 import dev.easytouch.rv.sensors.VirtualZoneController
 import dev.easytouch.rv.sensors.VirtualZoneSnapshot
 import dev.easytouch.rv.sensors.ZoneDriftMonitor
+import dev.easytouch.rv.sensors.ZoneOatSnapshot
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -92,6 +97,8 @@ class DualTransportArbiter(
     val autoHeatController = AutoHeatSourceController()
     val virtualZoneController = VirtualZoneController()
     val driftMonitor = ZoneDriftMonitor()
+    val oatTracker = OatAirflowTracker()
+    val oatSweepCoordinator = OatFanSweepCoordinator()
 
     private val _autoHeatDecisions = MutableStateFlow<Map<Int, AutoHeatDecision>>(emptyMap())
     val autoHeatDecisions: StateFlow<Map<Int, AutoHeatDecision>> = _autoHeatDecisions.asStateFlow()
@@ -102,8 +109,15 @@ class DualTransportArbiter(
     private val _activeAlerts = MutableStateFlow<List<ClimateAlert>>(emptyList())
     val activeAlerts: StateFlow<List<ClimateAlert>> = _activeAlerts.asStateFlow()
 
+    private val _zoneOatSnapshots = MutableStateFlow<Map<Int, ZoneOatSnapshot>>(emptyMap())
+    val zoneOatSnapshots: StateFlow<Map<Int, ZoneOatSnapshot>> = _zoneOatSnapshots.asStateFlow()
+
+    private val _resolvedOutdoorByZone = MutableStateFlow<Map<Int, ResolvedOutdoorTemp>>(emptyMap())
+    val resolvedOutdoorByZone: StateFlow<Map<Int, ResolvedOutdoorTemp>> = _resolvedOutdoorByZone.asStateFlow()
+
     private var supervisorJob: Job? = null
     private var backgroundGraceJob: Job? = null
+    private var sweepTimerJob: Job? = null
     @Volatile private var isForeground: Boolean = true
 
     val coalescer = CommandCoalescer(
@@ -238,6 +252,14 @@ class DualTransportArbiter(
         if (data != null) {
             _extraData.value = data
             _extraDataByZone.value = _extraDataByZone.value + (zoneId to data)
+            val oatCfg = repository.preferences.value.oatAirflowConfig
+            _zoneOatSnapshots.value = oatTracker.recordExtraData(
+                extra = data,
+                config = oatCfg,
+                activeSweepZoneId = oatSweepCoordinator.activeZoneId,
+                activeSweepRemainingSec = oatSweepCoordinator.remainingSeconds(),
+            )
+            _liveStatus.value?.let { st -> updateResolvedOutdoor(st) }
         }
         return data
     }
@@ -462,9 +484,109 @@ class DualTransportArbiter(
         _liveStatus.value = coalescer.applyOptimisticOverlay(status)
         _transportSnapshot.value = _transportSnapshot.value.copy(lastSyncedAtMs = status.receivedAtMs)
         cycleTracker.record(status)
+        val oatCfg = repository.preferences.value.oatAirflowConfig
+        _zoneOatSnapshots.value = oatTracker.recordStatus(
+            status = status,
+            config = oatCfg,
+            activeSweepZoneId = oatSweepCoordinator.activeZoneId,
+            activeSweepRemainingSec = oatSweepCoordinator.remainingSeconds(),
+        )
         if (device != null) {
+            tickOatSweep(device, status)
+            updateResolvedOutdoor(status)
             evaluateBtSensorsAndAlerts(device, status)
             evaluateAutoHeatCutoff(device, status)
+        }
+    }
+
+    fun requestOatFanSweep(zoneId: Int) {
+        oatSweepCoordinator.requestSweep(zoneId)
+        val device = repository.activeThermostat() ?: return
+        val status = _liveStatus.value ?: return
+        tickOatSweep(device, status)
+    }
+
+    fun requestOatFanSweepAll() {
+        val status = _liveStatus.value ?: return
+        oatSweepCoordinator.requestSweepAll(status.sortedZoneIds)
+        val device = repository.activeThermostat() ?: return
+        tickOatSweep(device, status)
+    }
+
+    fun cancelOatFanSweep() {
+        sweepTimerJob?.cancel()
+        sweepTimerJob = null
+        val restore = oatSweepCoordinator.cancelActive()
+        if (restore != null) {
+            logger.i(LogCategory.ARBITER, "OAT fan sweep canceled on Z${restore.zoneId + 1}; restoring prior mode")
+            enqueueChange(restore.zoneId, restore.changes, immediate = true)
+        }
+        _liveStatus.value?.let { st ->
+            _zoneOatSnapshots.value = oatTracker.snapshots(repository.preferences.value.oatAirflowConfig)
+            updateResolvedOutdoor(st)
+        }
+    }
+
+    private fun tickOatSweep(device: SavedThermostat, status: ThermostatStatus) {
+        if (_transportSnapshot.value.activeRoute == ActiveRoute.NONE) return
+        val prefs = repository.preferences.value
+        val hasBtExt = resolveBtExteriorTempF() != null
+        val modelPrefix = status.modelPrefix.ifBlank { device.modelPrefix }
+        val action = oatSweepCoordinator.tick(
+            status = status,
+            zoneConfigs = _zoneConfigs.value,
+            modelPrefix = modelPrefix,
+            oatSnapshots = _zoneOatSnapshots.value,
+            config = prefs.oatAirflowConfig,
+            hasBtExterior = hasBtExt,
+        )
+        when (action) {
+            is OatSweepAction.StartSweep -> {
+                logger.i(LogCategory.ARBITER, "Starting ${action.durationSec}s OAT fan sweep on Z${action.zoneId + 1}")
+                enqueueChange(action.zoneId, action.changes, immediate = true)
+                ensureSweepCountdownRunning()
+            }
+            is OatSweepAction.RestoreAfterSweep -> {
+                logger.i(LogCategory.ARBITER, "Completed OAT fan sweep on Z${action.zoneId + 1} (captured ${action.capturedOatF}°F); restoring prior mode")
+                enqueueChange(action.zoneId, action.changes, immediate = true)
+                // If additional zones were queued (Sweep All), schedule next tick shortly after restore
+                if (oatSweepCoordinator.activeZoneId == null) {
+                    sweepTimerJob?.cancel()
+                    sweepTimerJob = null
+                }
+            }
+            is OatSweepAction.AbortedByUser -> {
+                logger.i(LogCategory.ARBITER, "OAT fan sweep on Z${action.zoneId + 1} yielded to user mode change")
+                sweepTimerJob?.cancel()
+                sweepTimerJob = null
+            }
+            null -> if (oatSweepCoordinator.activeZoneId != null) ensureSweepCountdownRunning()
+        }
+        _zoneOatSnapshots.value = oatTracker.snapshots(
+            config = prefs.oatAirflowConfig,
+            activeSweepZoneId = oatSweepCoordinator.activeZoneId,
+            activeSweepRemainingSec = oatSweepCoordinator.remainingSeconds(),
+        )
+    }
+
+    private fun ensureSweepCountdownRunning() {
+        if (sweepTimerJob?.isActive == true) return
+        sweepTimerJob = scope.launch {
+            while (isActive && oatSweepCoordinator.activeZoneId != null) {
+                delay(3_000L)
+                val dev = repository.activeThermostat() ?: break
+                val st = _liveStatus.value ?: break
+                _zoneOatSnapshots.value = oatTracker.snapshots(
+                    config = repository.preferences.value.oatAirflowConfig,
+                    activeSweepZoneId = oatSweepCoordinator.activeZoneId,
+                    activeSweepRemainingSec = oatSweepCoordinator.remainingSeconds(),
+                )
+                updateResolvedOutdoor(st)
+                if (oatSweepCoordinator.remainingSeconds() <= 0L) {
+                    refreshNow(forceBypassSettle = true)
+                    tickOatSweep(dev, _liveStatus.value ?: st)
+                }
+            }
         }
     }
 
@@ -476,10 +598,17 @@ class DualTransportArbiter(
     fun reevaluateVirtualZonesNow() {
         val device = repository.activeThermostat() ?: return
         val status = _liveStatus.value ?: return
+        _zoneOatSnapshots.value = oatTracker.snapshots(
+            config = repository.preferences.value.oatAirflowConfig,
+            activeSweepZoneId = oatSweepCoordinator.activeZoneId,
+            activeSweepRemainingSec = oatSweepCoordinator.remainingSeconds(),
+        )
+        updateResolvedOutdoor(status)
         evaluateBtSensorsAndAlerts(device, status)
+        evaluateAutoHeatCutoff(device, status)
     }
 
-    private fun resolveExteriorTempF(status: ThermostatStatus): Double? {
+    private fun resolveBtExteriorTempF(): Double? {
         val prefs = repository.preferences.value
         val readings = envSensorScanner?.readings?.value.orEmpty()
         val staleMs = prefs.driftAlertConfig.staleSensorMinutes.coerceIn(1, 60) * 60_000L
@@ -491,8 +620,26 @@ class DualTransportArbiter(
                 if (now - r.timestampMs > staleMs || r.smartHomeDisabledHint) return@mapNotNull null
                 r.tempF?.plus(assigned.tempOffsetF)
             }
-        if (extTemps.isNotEmpty()) return extTemps.average()
-        return status.outdoorTempF?.toDouble()
+        return extTemps.takeIf { it.isNotEmpty() }?.average()
+    }
+
+    private fun updateResolvedOutdoor(status: ThermostatStatus) {
+        val oatCfg = repository.preferences.value.oatAirflowConfig
+        val btExt = resolveBtExteriorTempF()
+        val activeSweepZ = oatSweepCoordinator.activeZoneId
+        val sweepRem = oatSweepCoordinator.remainingSeconds()
+        val map = linkedMapOf<Int, ResolvedOutdoorTemp>()
+        for (zId in status.sortedZoneIds) {
+            map[zId] = oatTracker.resolveForZone(
+                zoneId = zId,
+                status = status,
+                btExteriorTempF = btExt,
+                config = oatCfg,
+                activeSweepZoneId = activeSweepZ,
+                activeSweepRemainingSec = sweepRem,
+            )
+        }
+        _resolvedOutdoorByZone.value = map
     }
 
     private fun evaluateBtSensorsAndAlerts(device: SavedThermostat, status: ThermostatStatus) {
@@ -500,13 +647,14 @@ class DualTransportArbiter(
         val readings = envSensorScanner?.readings?.value.orEmpty()
         val alertCfg = prefs.driftAlertConfig
         val staleMs = alertCfg.staleSensorMinutes.coerceIn(1, 60) * 60_000L
-        val exteriorTempF = resolveExteriorTempF(status)
+        val resolvedByZone = _resolvedOutdoorByZone.value
         val modelPrefix = status.modelPrefix.ifBlank { device.modelPrefix }
 
         val nextVirtuals = linkedMapOf<Int, VirtualZoneSnapshot>()
         val allAlerts = mutableListOf<ClimateAlert>()
 
         for ((zoneId, z) in status.zones) {
+            val resolvedOutdoor = resolvedByZone[zoneId]
             val assignedForZone = prefs.assignedSensors.filter {
                 it.role == SensorRole.ZONE_CONTROL && it.zoneId == zoneId
             }
@@ -524,8 +672,9 @@ class DualTransportArbiter(
                 modelPrefix = modelPrefix,
                 virtualCfg = vCfg,
                 zoneReadings = zoneReadings,
-                exteriorTempF = exteriorTempF,
+                exteriorTempF = resolvedOutdoor?.tempF,
                 staleTimeoutMs = staleMs,
+                exteriorOatStagnant = resolvedOutdoor?.isStagnant == true,
             )
             if (assignedForZone.isNotEmpty() || vCfg.enabled) {
                 nextVirtuals[zoneId] = vOut.snapshot
@@ -611,14 +760,21 @@ class DualTransportArbiter(
 
     private fun evaluateAutoHeatCutoff(device: SavedThermostat, status: ThermostatStatus) {
         val decisions = linkedMapOf<Int, AutoHeatDecision>()
-        val extTemp = resolveExteriorTempF(status)
+        val resolvedByZone = _resolvedOutdoorByZone.value
         for ((zoneId, z) in status.zones) {
             val cutoffCfg = device.autoHeatCutoffFor(zoneId)
             if (!cutoffCfg.enabled) continue
             val zoneCfg = _zoneConfigs.value[zoneId]?.takeIf { it.isValid }
                 ?: ZoneConfig.fallbackFor(zoneId, status.modelPrefix.ifBlank { device.modelPrefix })
             val profile = device.furnaceProfileFor(zoneId)
-            val decision = autoHeatController.evaluate(status, z, zoneCfg, cutoffCfg, profile, overrideOutdoorTempF = extTemp)
+            val decision = autoHeatController.evaluate(
+                status = status,
+                zone = z,
+                zoneConfig = zoneCfg,
+                cutoffConfig = cutoffCfg,
+                furnaceProfile = profile,
+                outdoorReading = resolvedByZone[zoneId],
+            )
             if (decision != null) {
                 decisions[zoneId] = decision
                 val targetMode = decision.recommendedModeCode
@@ -715,6 +871,7 @@ class DualTransportArbiter(
     suspend fun shutdown() {
         supervisorJob?.cancel()
         backgroundGraceJob?.cancel()
+        sweepTimerJob?.cancel()
         coalescer.cancelAll()
         bleTransport.disconnect("shutdown")
         cloudTransport.disconnect()

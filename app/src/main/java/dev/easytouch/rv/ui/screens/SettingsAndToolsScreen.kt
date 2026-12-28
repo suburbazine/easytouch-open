@@ -297,6 +297,85 @@ fun SettingsAndToolsScreen(
                 }
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+                val oatCfg = prefs.oatAirflowConfig
+                Text(
+                    "Wall / Roof OAT Sensor Airflow Guard",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    "Wired/roof OAT sensors trap stagnant hot (solar-soaked) or cold air when a zone is idle. Each measured zone's fan must cycle to move air over the sensor — or pair a shaded BT Exterior sensor under Sensors.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                ToggleRow(
+                    title = "Require Zone Fan Airflow for Wall/Roof OAT",
+                    subtitle = "Ignores stagnant idle roof OAT for heat-pump cutoff & exterior hysteresis until fan sweeps air",
+                    checked = oatCfg.requireAirflowForWallOat,
+                    onCheckedChange = { req -> viewModel.updateOatAirflowConfig { it.copy(requireAirflowForWallOat = req) } },
+                )
+                if (oatCfg.requireAirflowForWallOat) {
+                    Text(
+                        "Airflow Qualify: ${oatCfg.minAirflowSeconds}s  ·  Reading Freshness TTL: ${oatCfg.freshnessTtlMinutes}m",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = BleEmerald,
+                    )
+                    Slider(
+                        value = oatCfg.minAirflowSeconds.toFloat(),
+                        onValueChange = { v -> viewModel.updateOatAirflowConfig { it.copy(minAirflowSeconds = (v / 15f).roundToInt() * 15) } },
+                        valueRange = 15f..120f,
+                        steps = 6,
+                    )
+                    Slider(
+                        value = oatCfg.freshnessTtlMinutes.toFloat(),
+                        onValueChange = { v -> viewModel.updateOatAirflowConfig { it.copy(freshnessTtlMinutes = (v / 5f).roundToInt() * 5) } },
+                        valueRange = 5f..60f,
+                        steps = 10,
+                    )
+                }
+                ToggleRow(
+                    title = "Auto Fan Sweep When OAT Stale",
+                    subtitle = "Briefly runs Fan-Only Low on idle zones (one at a time, only when no BT exterior sensor is assigned) and restores prior mode",
+                    checked = oatCfg.autoFanSweepEnabled,
+                    onCheckedChange = { auto -> viewModel.updateOatAirflowConfig { it.copy(autoFanSweepEnabled = auto) } },
+                )
+                if (oatCfg.autoFanSweepEnabled) {
+                    Text(
+                        "Sweep Every ${oatCfg.autoSweepIntervalMinutes}m  ·  Duration ${oatCfg.sweepDurationSeconds}s",
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                    Slider(
+                        value = oatCfg.autoSweepIntervalMinutes.toFloat(),
+                        onValueChange = { v -> viewModel.updateOatAirflowConfig { it.copy(autoSweepIntervalMinutes = (v / 15f).roundToInt() * 15) } },
+                        valueRange = 15f..120f,
+                        steps = 6,
+                    )
+                }
+                val anySweepActive = state.zoneOatSnapshots.values.any { it.sweepInProgress }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    if (anySweepActive) {
+                        OutlinedButton(onClick = viewModel::cancelOatFanSweep, modifier = Modifier.weight(1f)) {
+                            Text("Cancel Fan Sweep")
+                        }
+                    } else {
+                        OutlinedButton(
+                            onClick = { viewModel.triggerOatFanSweep(state.selectedZoneId) },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("Sweep Zone ${state.selectedZoneId + 1}")
+                        }
+                        if ((status?.zones?.size ?: 0) > 1) {
+                            OutlinedButton(
+                                onClick = viewModel::triggerOatFanSweepAll,
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text("Sweep All Zones")
+                            }
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
                 Text(
                     "Wall-Unit Firmware Temperature Gap: EasyTouch's internal cycle gap (Settings → Temperature Gap on the wall display) is not yet confirmed over BLE JSON; real-world observed Cool & Heat cut-in/cut-out gap is measured live under Diagnostics → Cycles & Gap.",
                     style = MaterialTheme.typography.labelSmall,

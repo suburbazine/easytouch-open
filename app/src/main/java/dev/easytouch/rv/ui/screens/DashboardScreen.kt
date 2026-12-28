@@ -239,6 +239,7 @@ fun DashboardScreen(
                 furnaceProfile = state.activeFurnaceProfile,
                 virtualConfig = activeDevice.virtualControlFor(zone.zoneId),
                 virtualSnapshot = state.virtualZoneSnapshots[zone.zoneId],
+                resolvedOutdoor = state.resolvedOutdoorByZone[zone.zoneId],
                 useCelsius = state.preferences.useCelsius,
                 onAdjustSingle = viewModel::adjustSingleSetpoint,
                 onAdjustAutoHeat = viewModel::adjustAutoHeatSetpoint,
