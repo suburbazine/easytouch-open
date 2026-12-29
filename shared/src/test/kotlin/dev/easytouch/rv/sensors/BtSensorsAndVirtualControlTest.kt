@@ -162,8 +162,8 @@ class BtSensorsAndVirtualControlTest {
 
         val out = ctrl.evaluate(zone, zCfg, "350", vCfg, listOf(sensorReading), exteriorTempF = 99.0)
         assertEquals(VirtualDemandState.CALLING_COOL, out.snapshot.demandState)
-        // Wall is 71F -> commands wall cool_sp = 68F (within 72 +/- 6 safe clamp)
-        assertEquals(68, out.changesToSend["cool_sp"])
+        // Wall is 71F -> commands wall cool_sp = 67F (4F cushion, within 72 +/- 6 safe clamp)
+        assertEquals(67, out.changesToSend["cool_sp"])
         // High error (>3F) + 99F outside -> Cycled High (0x40 | 3 = 67)!
         assertEquals(67, out.changesToSend["coolFan"])
         assertNotNull(out.snapshot.effectiveTempF)
@@ -245,19 +245,27 @@ class BtSensorsAndVirtualControlTest {
         assertEquals(60, outCall.snapshot.commandedWallSpF)
         assertEquals(60, outCall.changesToSend["autoHeat_sp"])
 
-        // Mid-cycle at 60.4F with mild gap (3.0F -> halfGap=1.5F, shutoff at 61.5F): must STAY calling heat, not drop out at 60.5F!
-        now += 30_000L
-        val zMid = zCold.copy(insideTempF = 60, autoHeatSp = 60)
+        // Mid-cycle at 60.8F with midpoint gap (2.0F -> shutoff at 61.0F): must STAY calling heat,
+        // and when Wall SP is already 64F (4F cushion), must NOT thrash setpoint on a 1F wall rise!
+        now += 60_000L
+        val zMid = zCold.copy(insideTempF = 60, autoHeatSp = 64)
         val btMid = btCold.copy(tempF = 60.8, timestampMs = now)
-        val outMid = ctrl.evaluate(zMid, zCfg, "350", vCfg, listOf(btMid), exteriorTempF = null) // midpoint gap = 2.0F -> shutoff at 61.0F
+        val outMid = ctrl.evaluate(zMid, zCfg, "350", vCfg, listOf(btMid), exteriorTempF = null)
         assertEquals(VirtualDemandState.CALLING_HEAT, outMid.snapshot.demandState)
-        assertEquals(63, outMid.changesToSend["autoHeat_sp"])
+        assertTrue("Should not thrash Wall SP mid-cycle when already >= wallTemp+2", outMid.changesToSend.isEmpty())
 
-        // Crosses shutoff threshold (61.2F >= 61.0F): transitions cleanly to SATISFIED and commands wall shutoff SP!
-        now += 30_000L
-        val zWarm = zCold.copy(insideTempF = 61, autoHeatSp = 63)
-        val btWarm = btCold.copy(tempF = 61.2, timestampMs = now)
-        val outStop = ctrl.evaluate(zWarm, zCfg, "350", vCfg, listOf(btWarm), exteriorTempF = null)
+        // Crosses shutoff threshold (61.2F >= 61.0F) ONLY 2 min into cycle (< 5 min minCycleOnMinutes):
+        // Anti-short-cycle guard MUST hold CALLING_HEAT until minCycleOnMinutes elapses!
+        now += 60_000L
+        val zEarlyWarm = zCold.copy(insideTempF = 61, autoHeatSp = 64)
+        val btEarlyWarm = btCold.copy(tempF = 61.2, timestampMs = now)
+        val outHeld = ctrl.evaluate(zEarlyWarm, zCfg, "350", vCfg, listOf(btEarlyWarm), exteriorTempF = null)
+        assertEquals(VirtualDemandState.CALLING_HEAT, outHeld.snapshot.demandState)
+        assertTrue(outHeld.snapshot.summary.contains("Min-On"))
+
+        // Once >= 5 min minCycleOnMinutes have elapsed: transitions cleanly to SATISFIED and commands shutoff SP!
+        now += 4 * 60_000L
+        val outStop = ctrl.evaluate(zEarlyWarm, zCfg, "350", vCfg, listOf(btEarlyWarm.copy(timestampMs = now)), exteriorTempF = null)
         assertEquals(VirtualDemandState.SATISFIED, outStop.snapshot.demandState)
         assertEquals(58, outStop.changesToSend["autoHeat_sp"])
     }

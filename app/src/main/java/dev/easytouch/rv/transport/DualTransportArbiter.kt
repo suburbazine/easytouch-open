@@ -209,17 +209,25 @@ class DualTransportArbiter(
                 delay(graceSec * 1_000L)
             }
             if (!isForeground) {
-                // Before releasing BLE in the background, restore any active virtual BT offsets back to
-                // the user's true target setpoints so the wall thermostat is never left stranded!
+                // Before releasing BLE in the background, restore virtual BT offsets back to true
+                // targets ONLY for idle zones — never chop off an actively running Heating/Cooling
+                // cycle mid-burn (which causes short-cycling when the user briefly leaves the app!).
                 val activeDev = repository.activeThermostat()
                 val curStatus = _liveStatus.value
                 if (activeDev != null && curStatus != null && _transportSnapshot.value.activeRoute != ActiveRoute.NONE) {
                     for ((zId, z) in curStatus.zones) {
                         val vCfg = activeDev.virtualControlFor(zId)
                         if (!vCfg.enabled) continue
+                        val state = z.activeState(curStatus.systemPower)
+                        val isRunningCycle = state == dev.easytouch.rv.protocol.HvacActiveState.HEATING ||
+                            state == dev.easytouch.rv.protocol.HvacActiveState.COOLING
+                        if (isRunningCycle) {
+                            logger.i(LogCategory.ARBITER, "Z${zId + 1} actively $state; leaving current wall SP intact on background release to avoid short-cycling")
+                            continue
+                        }
                         val restore = virtualZoneController.buildRestoreTargetChanges(z, vCfg)
                         if (restore.isNotEmpty()) {
-                            logger.i(LogCategory.ARBITER, "Restoring true target $restore on Z${zId + 1} before background BLE release")
+                            logger.i(LogCategory.ARBITER, "Restoring true target $restore on idle Z${zId + 1} before background BLE release")
                             sendRawChange(EasyTouchCodec.buildChange(zId, restore))
                         }
                     }

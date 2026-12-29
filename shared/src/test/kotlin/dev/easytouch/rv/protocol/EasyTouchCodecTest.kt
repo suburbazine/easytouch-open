@@ -129,6 +129,27 @@ class EasyTouchCodecTest {
         assertEquals("eleFan", FanEncoding.fanChangeKeyForMode(5, modelPrefix = "352"))
         assertEquals("autoFan", FanEncoding.fanChangeKeyForMode(11, modelPrefix = "350"))
         assertEquals("gasFan", FanEncoding.fanChangeKeyForMode(4, modelPrefix = "350"))
+
+        // Auto Furnace (11) syncs gasFan for speeds permitted by FA[4]=99 (0x63: Cycled/Manual/Off, no Full Auto)
+        val cfg350 = ZoneConfig(
+            zoneId = 0,
+            availableModes = setOf(0, 1, 2, 4, 5, 10, 11),
+            fanCapabilities = listOf(16, 35, 195, 99, 99, 195, 17, 195, 195, 195, 195, 195),
+        )
+        assertEquals(
+            mapOf("autoFan" to 67, "gasFan" to 67),
+            FanEncoding.buildFanChanges(11, cfg350, "350", 67),
+        )
+        // Full Auto (128) is NOT permitted by FA[4]=99, so only autoFan is written
+        assertEquals(
+            mapOf("autoFan" to 128),
+            FanEncoding.buildFanChanges(11, cfg350, "350", 128),
+        )
+        // Auto Heat Pump (10) syncs eleFan alongside autoFan
+        assertEquals(
+            mapOf("autoFan" to 66, "eleFan" to 66),
+            FanEncoding.buildFanChanges(10, cfg350, "350", 66),
+        )
     }
 
     @Test

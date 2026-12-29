@@ -397,18 +397,17 @@ class DesktopController(
     }
 
     fun setFanRaw(zoneId: Int, fanKey: String, rawValue: Int) {
-        val sanitized = dev.easytouch.rv.protocol.FanEncoding.sanitizeForWrite(rawValue)
-        val changes = linkedMapOf<String, Any>(fanKey to sanitized)
         val z = liveStatus.value?.zones?.get(zoneId)
-        if (z != null && z.modeNum == EasyTouchMode.AUTO_FURNACE.code) {
+        val changes = if (z != null) {
             val active = storage.activeThermostat()
             val prefix = liveStatus.value?.modelPrefix?.ifBlank { active?.modelPrefix.orEmpty() }.orEmpty()
-            val gasFa = configFor(zoneId).faForMode(EasyTouchMode.FURNACE.code, prefix)
-            if (dev.easytouch.rv.protocol.FanEncoding.availableOptions(gasFa).any { it.rawValue == sanitized }) {
-                changes["gasFan"] = sanitized
-            }
+            dev.easytouch.rv.protocol.FanEncoding.buildFanChanges(z.modeNum, configFor(zoneId), prefix, rawValue)
+        } else {
+            mapOf(fanKey to dev.easytouch.rv.protocol.FanEncoding.sanitizeForWrite(rawValue))
         }
-        enqueueChange(zoneId, changes, immediate = true)
+        if (changes.isNotEmpty()) {
+            enqueueChange(zoneId, changes, immediate = true)
+        }
     }
 
     fun configFor(zoneId: Int): ZoneConfig {

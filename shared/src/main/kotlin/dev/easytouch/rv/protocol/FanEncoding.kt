@@ -63,6 +63,46 @@ object FanEncoding {
         else -> null
     }
 
+    /**
+     * Builds the Change map for a fan selection in [modeNum].
+     *
+     * On EasyTouch 350 / Dometic CCC2, Auto Furnace (mode 11) reads `autoFan` for display/cooling
+     * while the heating half can rely on `gasFan` (and similarly Auto Heat Pump / Heat Strip modes
+     * 9–10 pair with `eleFan`). Syncing the matching secondary heat-fan register whenever the chosen
+     * speed is permitted by its `FA` capability prevents out-of-sync cycled fan behavior.
+     */
+    fun buildFanChanges(
+        modeNum: Int,
+        zoneConfig: ZoneConfig,
+        modelPrefix: String,
+        rawValue: Int,
+    ): Map<String, Any> {
+        val primaryKey = fanChangeKeyForMode(modeNum, modelPrefix) ?: return emptyMap()
+        val sanitized = sanitizeForWrite(rawValue)
+        val changes = linkedMapOf<String, Any>(primaryKey to sanitized)
+        when (modeNum) {
+            EasyTouchMode.AUTO_FURNACE.code -> {
+                val gasFa = zoneConfig.faForMode(EasyTouchMode.FURNACE.code, modelPrefix)
+                if (availableOptions(gasFa).any { it.rawValue == sanitized }) {
+                    changes["gasFan"] = sanitized
+                }
+            }
+            EasyTouchMode.AUTO_HEAT_PUMP.code -> {
+                val hpFa = zoneConfig.faForMode(EasyTouchMode.HEAT_PUMP.code, modelPrefix)
+                if (availableOptions(hpFa).any { it.rawValue == sanitized }) {
+                    changes["eleFan"] = sanitized
+                }
+            }
+            EasyTouchMode.AUTO_HEAT_STRIP.code -> {
+                val hsFa = zoneConfig.faForMode(EasyTouchMode.HEAT_STRIP.code, modelPrefix)
+                if (availableOptions(hsFa).any { it.rawValue == sanitized }) {
+                    changes["eleFan"] = sanitized
+                }
+            }
+        }
+        return changes
+    }
+
     fun speedLabel(speed: Int, maxSpeeds: Int): String = when {
         speed <= 0 -> "Off"
         maxSpeeds <= 1 -> "On"

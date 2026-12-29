@@ -2,9 +2,11 @@ package dev.easytouch.rv.sensors
 
 import dev.easytouch.rv.protocol.EasyTouchMode
 import dev.easytouch.rv.protocol.FanEncoding
+import dev.easytouch.rv.protocol.HvacActiveState
 import dev.easytouch.rv.protocol.ModeCategory
 import dev.easytouch.rv.protocol.ZoneConfig
 import dev.easytouch.rv.protocol.ZoneStatus
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 enum class VirtualDemandState(val label: String) {
@@ -56,6 +58,7 @@ class VirtualZoneController(
 
     private val callingByZone = mutableMapOf<Int, Boolean>()
     private val activeBandByZone = mutableMapOf<Int, ActiveBand>()
+    private val lastTransitionMsByZone = mutableMapOf<Int, Long>()
     private val lastFanStageMsByZone = mutableMapOf<Int, Long>()
     private val lastCommandMsByZone = mutableMapOf<Int, Long>()
 
@@ -83,6 +86,7 @@ class VirtualZoneController(
         if (!virtualCfg.enabled) {
             callingByZone.remove(zone.zoneId)
             activeBandByZone.remove(zone.zoneId)
+            lastTransitionMsByZone.remove(zone.zoneId)
             return VirtualControlOutput(
                 snapshot = VirtualZoneSnapshot(
                     zoneId = zone.zoneId,
@@ -216,7 +220,7 @@ class VirtualZoneController(
         )
         val halfGap = dynamicGap / 2.0
 
-        val nowCalling: Boolean = when (band) {
+        val rawNowCalling: Boolean = when (band) {
             ActiveBand.COOLING -> when {
                 effTempF >= targetF + halfGap -> true
                 effTempF <= targetF - halfGap -> false
@@ -229,8 +233,41 @@ class VirtualZoneController(
             }
             ActiveBand.NONE -> false
         }
+
+        // Anti-short-cycle guard: enforce minimum ON time and minimum OFF rest time
+        // unless temperature has deviated by >= 3.0°F beyond target (safety override).
+        val minOnMs = virtualCfg.minCycleOnMinutes.coerceIn(0, 30) * 60_000L
+        val minOffMs = virtualCfg.minCycleOffMinutes.coerceIn(0, 30) * 60_000L
+        val lastTransition = lastTransitionMsByZone[zone.zoneId]
+        var dwellHoldNote: String? = null
+        val nowCalling: Boolean = when {
+            wasCalling && !rawNowCalling && lastTransition != null && (now - lastTransition) < minOnMs -> {
+                val overshoot = if (isCooling) (targetF - effTempF) else (effTempF - targetF)
+                if (overshoot >= 3.0) {
+                    false
+                } else {
+                    val remSec = ((minOnMs - (now - lastTransition)) / 1_000L).coerceAtLeast(1L)
+                    dwellHoldNote = "Min-On ${remSec}s"
+                    true
+                }
+            }
+            !wasCalling && rawNowCalling && lastTransition != null && (now - lastTransition) < minOffMs -> {
+                val excursion = if (isCooling) (effTempF - targetF) else (targetF - effTempF)
+                if (excursion >= 3.0) {
+                    true
+                } else {
+                    val remSec = ((minOffMs - (now - lastTransition)) / 1_000L).coerceAtLeast(1L)
+                    dwellHoldNote = "Min-Off ${remSec}s"
+                    false
+                }
+            }
+            else -> rawNowCalling
+        }
+        if (nowCalling != wasCalling || (nowCalling && lastTransition == null)) {
+            lastTransitionMsByZone[zone.zoneId] = now
+        }
         callingByZone[zone.zoneId] = nowCalling
-        activeBandByZone[zone.zoneId] = if (nowCalling) band else band
+        activeBandByZone[zone.zoneId] = band
 
         val wallTemp = zone.insideTempF
         val maxOff = virtualCfg.maxWallOffsetF.coerceIn(2, 10)
@@ -251,11 +288,16 @@ class VirtualZoneController(
                 ModeCategory.AUTO -> zone.autoCoolSp
                 else -> zone.coolSp
             }
-            // While calling cool, never command a Wall SP higher than target; when holding, never lower than target
-            val rawDesired = if (nowCalling) minOf(targetF, wallTemp - 3) else maxOf(targetF, wallTemp + 3)
             val safeMin = (targetF - maxOff).coerceAtLeast(zoneConfig.minCoolF)
             val safeMax = (targetF + maxOff).coerceAtMost(zoneConfig.maxCoolF)
-            desiredWallSp = rawDesired.coerceIn(safeMin, safeMax)
+            // Avoid mid-cycle 1°F setpoint thrashing: hold currentHwSp if it already maintains the desired call/stop margin!
+            val alreadySatisfiesCall = nowCalling && currentHwSp in safeMin..minOf(targetF, wallTemp - 2)
+            val alreadySatisfiesHold = !nowCalling && currentHwSp in maxOf(targetF, wallTemp + 2)..safeMax
+            desiredWallSp = when {
+                alreadySatisfiesCall || alreadySatisfiesHold -> currentHwSp
+                nowCalling -> minOf(targetF, wallTemp - 4).coerceIn(safeMin, safeMax)
+                else -> maxOf(targetF, wallTemp + 3).coerceIn(safeMin, safeMax)
+            }
             if (canSendCommand && desiredWallSp != currentHwSp) {
                 changes[spKey] = desiredWallSp
                 if (modeCat == ModeCategory.AUTO && zone.autoHeatSp > desiredWallSp - 2) {
@@ -284,11 +326,16 @@ class VirtualZoneController(
         } else if (isHeating) {
             val spKey = if (modeCat == ModeCategory.AUTO) "autoHeat_sp" else "heat_sp"
             val currentHwSp = if (modeCat == ModeCategory.AUTO) zone.autoHeatSp else zone.heatSp
-            // While calling heat, never command a Wall SP lower than target; when holding, never higher than target
-            val rawDesired = if (nowCalling) maxOf(targetF, wallTemp + 3) else minOf(targetF, wallTemp - 3)
             val safeMin = (targetF - maxOff).coerceAtLeast(zoneConfig.minHeatF)
             val safeMax = (targetF + maxOff).coerceAtMost(zoneConfig.maxHeatF)
-            desiredWallSp = rawDesired.coerceIn(safeMin, safeMax)
+            // Avoid mid-cycle 1°F setpoint thrashing: hold currentHwSp if it already maintains >= +2°F heating cushion!
+            val alreadySatisfiesCall = nowCalling && currentHwSp in maxOf(targetF, wallTemp + 2)..safeMax
+            val alreadySatisfiesHold = !nowCalling && currentHwSp in safeMin..minOf(targetF, wallTemp - 2)
+            desiredWallSp = when {
+                alreadySatisfiesCall || alreadySatisfiesHold -> currentHwSp
+                nowCalling -> maxOf(targetF, wallTemp + 4).coerceIn(safeMin, safeMax)
+                else -> minOf(targetF, wallTemp - 3).coerceIn(safeMin, safeMax)
+            }
             if (canSendCommand && desiredWallSp != currentHwSp) {
                 changes[spKey] = desiredWallSp
                 if (modeCat == ModeCategory.AUTO && zone.autoCoolSp < desiredWallSp + 2) {
@@ -321,6 +368,7 @@ class VirtualZoneController(
             append(demandState.label)
             append(" · Gap ")
             append(String.format("%.1f°F", dynamicGap))
+            if (dwellHoldNote != null) append(" · $dwellHoldNote")
             if (exteriorOatStagnant && virtualCfg.exteriorHysteresisEnabled) append(" (OAT stagnant)")
             if (desiredWallSp != null) append(" · Wall SP ${desiredWallSp}°F")
             if (dynamicFanLabel != null) append(" · Fan $dynamicFanLabel")
@@ -427,11 +475,13 @@ class VirtualZoneController(
         if (zoneId == null) {
             callingByZone.clear()
             activeBandByZone.clear()
+            lastTransitionMsByZone.clear()
             lastFanStageMsByZone.clear()
             lastCommandMsByZone.clear()
         } else {
             callingByZone.remove(zoneId)
             activeBandByZone.remove(zoneId)
+            lastTransitionMsByZone.remove(zoneId)
             lastFanStageMsByZone.remove(zoneId)
             lastCommandMsByZone.remove(zoneId)
         }

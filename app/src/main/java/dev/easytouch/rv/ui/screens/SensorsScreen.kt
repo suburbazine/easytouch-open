@@ -569,6 +569,27 @@ private fun VirtualZoneControlSection(
                 }
 
                 Text(
+                    "Anti-Short-Cycle Min On: ${vCfg.minCycleOnMinutes} min  ·  Min Off: ${vCfg.minCycleOffMinutes} min",
+                    style = MaterialTheme.typography.labelSmall,
+                )
+                Slider(
+                    value = vCfg.minCycleOnMinutes.toFloat(),
+                    onValueChange = { v ->
+                        viewModel.updateZoneVirtualControl(zId) { it.copy(minCycleOnMinutes = v.roundToInt()) }
+                    },
+                    valueRange = 1f..15f,
+                    steps = 13,
+                )
+                Slider(
+                    value = vCfg.minCycleOffMinutes.toFloat(),
+                    onValueChange = { v ->
+                        viewModel.updateZoneVirtualControl(zId) { it.copy(minCycleOffMinutes = v.roundToInt()) }
+                    },
+                    valueRange = 1f..15f,
+                    steps = 13,
+                )
+
+                Text(
                     "Max Safe Wall Setpoint Offset: ±${vCfg.maxWallOffsetF}°F (safety clamp around target)",
                     style = MaterialTheme.typography.labelSmall,
                 )

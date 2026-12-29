@@ -69,8 +69,10 @@ data class ZoneVirtualControlConfig(
     val aggregation: MultiSensorAggregation = MultiSensorAggregation.AVERAGE,
     val exteriorHysteresisEnabled: Boolean = true,
     val mildGapF: Double = 3.0,      // wider gap when outdoor load is mild (<= 10°F delta)
-    val extremeGapF: Double = 1.0,   // tighter gap when outdoor load is extreme (>= 30°F delta)
+    val extremeGapF: Double = 1.5,   // tighter gap when outdoor load is extreme (>= 30°F delta)
     val maxWallOffsetF: Int = 6,     // hard safety clamp around target on wall thermostat
+    val minCycleOnMinutes: Int = 5,  // anti-short-cycle: minimum active run time before shutting off
+    val minCycleOffMinutes: Int = 4, // anti-short-cycle: minimum off rest time before restarting
 )
 
 @Serializable
