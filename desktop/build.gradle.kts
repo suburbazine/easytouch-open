@@ -28,7 +28,7 @@ compose.desktop {
         nativeDistributions {
             targetFormats(TargetFormat.Dmg, TargetFormat.Msi, TargetFormat.Deb)
             packageName = "EasyTouchOpen"
-            packageVersion = "1.0.0"
+            packageVersion = "1.1.0"
             description = "Open-source local-first Bluetooth & Cloud controller for Micro-Air EasyTouch RV thermostats"
             vendor = "Xtremission LLC"
             copyright = "Copyright (c) 2026 EasyTouch Open Contributors (MIT License)"
