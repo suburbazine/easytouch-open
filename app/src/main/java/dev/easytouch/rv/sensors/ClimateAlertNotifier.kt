@@ -13,6 +13,8 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import dev.easytouch.rv.MainActivity
 import dev.easytouch.rv.R
+import dev.easytouch.rv.mob.MobNotificationActionReceiver
+import dev.easytouch.rv.mob.MobPendingChallenge
 
 /**
  * Posts high-priority Android notifications when a zone slides out of control
@@ -44,7 +46,65 @@ class ClimateAlertNotifier(private val context: Context) {
         ).apply {
             description = "Alerts when an RV zone loses ground while cooling/heating, drifts off target, or breaches safety bounds."
         }
+        val mobChannel = NotificationChannel(
+            MOB_CHANNEL_ID,
+            "Multi-Operator Control Handoffs",
+            NotificationManager.IMPORTANCE_HIGH,
+        ).apply {
+            description = "Notifies the active Primary operator when another operator requests thermostat BLE control."
+        }
         mgr.createNotificationChannel(channel)
+        mgr.createNotificationChannel(mobChannel)
+    }
+
+    fun showMobHandoffChallenge(challenge: MobPendingChallenge) {
+        if (!hasNotificationPermission()) return
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        val openPi = PendingIntent.getActivity(
+            context,
+            501,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val stayPi = PendingIntent.getBroadcast(
+            context,
+            502,
+            Intent(context, MobNotificationActionReceiver::class.java).apply {
+                action = MobNotificationActionReceiver.ACTION_STAY_PRIMARY
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val yieldPi = PendingIntent.getBroadcast(
+            context,
+            503,
+            Intent(context, MobNotificationActionReceiver::class.java).apply {
+                action = MobNotificationActionReceiver.ACTION_YIELD_NOW
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val msg = "${challenge.challengerName} is requesting Primary BLE control. Auto-yielding in ${challenge.remainingSec}s unless you tap Stay Primary."
+        val notif = NotificationCompat.Builder(context, MOB_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_thermostat_tile)
+            .setContentTitle("MOB Control Request (${challenge.challengerName})")
+            .setContentText(msg)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(msg))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setOngoing(true)
+            .setTimeoutAfter((challenge.timeoutSec + 2) * 1_000L)
+            .setContentIntent(openPi)
+            .addAction(0, "Stay Primary", stayPi)
+            .addAction(0, "Yield Now", yieldPi)
+            .build()
+
+        runCatching { NotificationManagerCompat.from(context).notify(MOB_NOTIFICATION_ID, notif) }
+    }
+
+    fun cancelMobHandoffChallenge() {
+        runCatching { NotificationManagerCompat.from(context).cancel(MOB_NOTIFICATION_ID) }
     }
 
     fun notifyAlerts(alerts: List<ClimateAlert>) {
@@ -85,6 +145,8 @@ class ClimateAlertNotifier(private val context: Context) {
 
     companion object {
         private const val CHANNEL_ID = "easytouch_climate_alerts"
+        private const val MOB_CHANNEL_ID = "easytouch_mob_handoff"
+        private const val MOB_NOTIFICATION_ID = 7072
         private const val COOLDOWN_MS = 15 * 60_000L
     }
 }

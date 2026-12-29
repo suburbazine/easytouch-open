@@ -2,6 +2,9 @@ package dev.easytouch.rv.desktop
 
 import dev.easytouch.rv.data.LogCategory
 import dev.easytouch.rv.data.ProtocolLogger
+import dev.easytouch.rv.mob.MobCodec
+import dev.easytouch.rv.mob.MobFrameType
+import dev.easytouch.rv.mob.MobPeerInfo
 import dev.easytouch.rv.protocol.EasyTouchCodec
 import dev.easytouch.rv.protocol.EasyTouchConstants
 import dev.easytouch.rv.protocol.ExtraData
@@ -80,6 +83,9 @@ class DesktopBleBridge(
 
     private val _sensorScanActive = MutableStateFlow(false)
     val sensorScanActive: StateFlow<Boolean> = _sensorScanActive.asStateFlow()
+
+    private val _mobPrimaryPeer = MutableStateFlow<MobPeerInfo?>(null)
+    val mobPrimaryPeer: StateFlow<MobPeerInfo?> = _mobPrimaryPeer.asStateFlow()
 
     private var process: Process? = null
     private var stdinWriter: BufferedWriter? = null
@@ -165,6 +171,28 @@ class DesktopBleBridge(
             val id = k.toIntOrNull() ?: return@forEach
             val hex = v.jsonPrimitive.contentOrNull ?: return@forEach
             mfg[id] = hexToBytes(hex)
+        }
+        // Passive MOB Mode beacon visibility on Desktop
+        mfg[MobCodec.COMPANY_ID_MOB]?.let(MobCodec::decode)?.let { mob ->
+            when (mob.type) {
+                MobFrameType.PRIMARY_LEASE -> {
+                    _mobPrimaryPeer.value = MobPeerInfo(
+                        operatorId24 = mob.operatorId24,
+                        operatorName = mob.operatorName.ifBlank { "Op-${mob.operatorId24.toString(16).takeLast(3)}" },
+                        rssi = rssi,
+                        lastSeenMs = System.currentTimeMillis(),
+                        virtualControlActive = mob.virtualControlActive,
+                        appForeground = mob.appForeground,
+                    )
+                }
+                MobFrameType.YIELDED -> {
+                    if (_mobPrimaryPeer.value?.operatorId24 == mob.operatorId24) {
+                        _mobPrimaryPeer.value = null
+                    }
+                }
+                else -> Unit
+            }
+            return
         }
         val svc = hashMapOf<Int, ByteArray>()
         (obj["svc"] as? JsonObject)?.forEach { (k, v) ->

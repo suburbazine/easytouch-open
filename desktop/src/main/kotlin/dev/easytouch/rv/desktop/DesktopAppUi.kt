@@ -114,6 +114,7 @@ fun DesktopEasyTouchApp(controller: DesktopController) {
     val banner by controller.bannerMessage.collectAsState()
     val isSyncing by controller.isSyncing.collectAsState()
     val resolvedOutdoorByZone by controller.resolvedOutdoorByZone.collectAsState()
+    val mobPrimaryPeer by controller.mobPrimaryPeer.collectAsState()
 
     var currentTab by remember {
         mutableStateOf(if (thermostats.isEmpty()) DesktopTab.DEVICES else DesktopTab.CONTROL)
@@ -216,6 +217,14 @@ fun DesktopEasyTouchApp(controller: DesktopController) {
                                 }
                                 if (isSyncing) {
                                     PillChip("Syncing…", WarnGold.copy(alpha = 0.2f), WarnGold)
+                                }
+                                val peer = mobPrimaryPeer
+                                if (peer != null && activeTransport != DesktopActiveTransport.BLE) {
+                                    PillChip(
+                                        text = "MOB Primary: ${peer.operatorName}",
+                                        color = CoolCyan.copy(alpha = 0.16f),
+                                        textColor = CoolCyan,
+                                    )
                                 }
                                 val (tColor, tBg) = when (activeTransport) {
                                     DesktopActiveTransport.BLE -> BleEmerald to BleEmerald.copy(alpha = 0.16f)

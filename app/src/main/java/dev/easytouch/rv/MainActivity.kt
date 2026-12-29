@@ -179,6 +179,8 @@ private fun EasyTouchOpenRoot(viewModel: ThermostatViewModel) {
                 AppTab.TOOLS -> SettingsAndToolsScreen(
                     state = state,
                     viewModel = viewModel,
+                    onRequestBlePermissions = requestBlePerms,
+                    onRequestNotificationPermission = requestNotifPerm,
                     modifier = Modifier.padding(innerPadding),
                 )
             }

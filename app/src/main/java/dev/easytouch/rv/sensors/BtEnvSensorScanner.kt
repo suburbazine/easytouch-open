@@ -9,6 +9,8 @@ import android.content.Context
 import dev.easytouch.rv.ble.BleScanner
 import dev.easytouch.rv.data.LogCategory
 import dev.easytouch.rv.data.ProtocolLogger
+import dev.easytouch.rv.mob.MobBeaconFrame
+import dev.easytouch.rv.mob.MobCodec
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -36,6 +38,9 @@ class BtEnvSensorScanner(
 
     private var activeCallback: ScanCallback? = null
     private var activeHighDuty: Boolean = false
+
+    @Volatile
+    var onMobBeaconReceived: ((MobBeaconFrame, Int) -> Unit)? = null
 
     @SuppressLint("MissingPermission")
     fun startListening(highDuty: Boolean = false) = synchronized(lock) {
@@ -103,6 +108,14 @@ class BtEnvSensorScanner(
             val id = mfgSparse.keyAt(i)
             val data = mfgSparse.valueAt(i)
             if (data != null) mfgMap[id] = data
+        }
+
+        // Route Multi-Operator Beacon (MOB) advertisements directly to MobCoordinator (zero extra scan slot!)
+        mfgMap[MobCodec.COMPANY_ID_MOB]?.let { mobBytes ->
+            MobCodec.decode(mobBytes)?.let { mobFrame ->
+                onMobBeaconReceived?.invoke(mobFrame, result.rssi)
+                return
+            }
         }
 
         val svcMap = hashMapOf<Int, ByteArray>()

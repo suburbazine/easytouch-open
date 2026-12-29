@@ -10,6 +10,8 @@ import dev.easytouch.rv.data.LogCategory
 import dev.easytouch.rv.data.ProtocolLogEntry
 import dev.easytouch.rv.data.SavedThermostat
 import dev.easytouch.rv.data.TransportPreference
+import dev.easytouch.rv.mob.MobConfig
+import dev.easytouch.rv.mob.MobSnapshot
 import dev.easytouch.rv.protocol.AutoHeatCutoffConfig
 import dev.easytouch.rv.protocol.EasyTouchConstants
 import dev.easytouch.rv.protocol.EasyTouchMode
@@ -65,6 +67,9 @@ data class ThermostatUiState(
     val activeAlerts: List<ClimateAlert> = emptyList(),
     val zoneOatSnapshots: Map<Int, ZoneOatSnapshot> = emptyMap(),
     val resolvedOutdoorByZone: Map<Int, ResolvedOutdoorTemp> = emptyMap(),
+    val mobSnapshot: MobSnapshot = MobSnapshot(),
+    val hasBleAdvertisePermission: Boolean = true,
+    val mobAdvertiserSupported: Boolean = true,
     val hasNotificationPermission: Boolean = true,
     val isScanningBle: Boolean = false,
     val discoveredBleDevices: List<DiscoveredEasyTouch> = emptyList(),
@@ -208,6 +213,7 @@ class ThermostatViewModel(application: Application) : AndroidViewModel(applicati
         val alerts: List<ClimateAlert>,
         val zoneOats: Map<Int, ZoneOatSnapshot>,
         val resolvedOutdoors: Map<Int, ResolvedOutdoorTemp>,
+        val mob: MobSnapshot,
     )
 
     private val telemetryFlow = combine(
@@ -223,7 +229,8 @@ class ThermostatViewModel(application: Application) : AndroidViewModel(applicati
             envScanner.isListening,
             arbiter.virtualSnapshots,
             arbiter.activeAlerts,
-        ) { r, l, v, al -> arrayOf<Any>(r, l, v, al) },
+            arbiter.mobSnapshot,
+        ) { r, l, v, al, mob -> arrayOf<Any>(r, l, v, al, mob) },
     ) { left, right ->
         @Suppress("UNCHECKED_CAST")
         TelemetryBundle(
@@ -236,6 +243,7 @@ class ThermostatViewModel(application: Application) : AndroidViewModel(applicati
             sensorScanActive = right[1] as Boolean,
             virtuals = right[2] as Map<Int, VirtualZoneSnapshot>,
             alerts = right[3] as List<ClimateAlert>,
+            mob = right[4] as MobSnapshot,
         )
     }
 
@@ -265,6 +273,9 @@ class ThermostatViewModel(application: Application) : AndroidViewModel(applicati
             activeAlerts = tele.alerts,
             zoneOatSnapshots = tele.zoneOats,
             resolvedOutdoorByZone = tele.resolvedOutdoors,
+            mobSnapshot = tele.mob,
+            hasBleAdvertisePermission = scanner.hasAdvertisePermission(),
+            mobAdvertiserSupported = app.mobAdvertiser.isSupported(),
             hasNotificationPermission = alertNotifier.hasNotificationPermission(),
             isScanningBle = aux.scanning,
             discoveredBleDevices = aux.discovered,
@@ -297,13 +308,35 @@ class ThermostatViewModel(application: Application) : AndroidViewModel(applicati
         if (repo.activeThermostat() != null) {
             arbiter.startForActiveThermostat()
         }
+        viewModelScope.launch {
+            arbiter.mobBanner.collect { msg ->
+                if (msg != null) {
+                    _snackbar.value = msg
+                    arbiter.consumeMobBanner()
+                }
+            }
+        }
     }
+
+    fun updateMobConfig(transform: (MobConfig) -> MobConfig) {
+        repo.updatePreferences { prefs ->
+            prefs.copy(mobConfig = transform(prefs.mobConfig))
+        }
+        arbiter.refreshMobContext()
+    }
+
+    fun mobRequestPrimary() = arbiter.mobRequestPrimaryControl()
+    fun mobCancelRequest() = arbiter.mobCancelHandoffRequest()
+    fun mobStayPrimary() = arbiter.mobStayPrimary()
+    fun mobYieldNow() = arbiter.mobYieldNow()
 
     fun requiredBlePermissions(): Array<String> = scanner.requiredPermissions()
 
     fun onPermissionsUpdated() {
         _permRefreshTick.value++
-        if (scanner.hasBlePermissions() && repo.activeThermostat() != null) {
+        app.mobAdvertiser.retryPendingIfPermitted()
+        arbiter.refreshMobContext()
+        if (scanner.hasBlePermissions() && repo.activeThermostat() != null && !arbiter.isBleConnectedPrimary()) {
             arbiter.startForActiveThermostat()
         }
     }

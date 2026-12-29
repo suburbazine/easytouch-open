@@ -1,5 +1,6 @@
 package dev.easytouch.rv.data
 
+import dev.easytouch.rv.mob.MobConfig
 import dev.easytouch.rv.protocol.AutoHeatCutoffConfig
 import dev.easytouch.rv.protocol.EasyTouchConstants
 import dev.easytouch.rv.protocol.FurnaceProfile
@@ -76,6 +77,7 @@ data class AppPreferences(
     val assignedSensors: List<AssignedBtSensor> = emptyList(),
     val driftAlertConfig: DriftAlertConfig = DriftAlertConfig(),
     val oatAirflowConfig: OatAirflowConfig = OatAirflowConfig(),
+    val mobConfig: MobConfig = MobConfig(),
     val activeThermostatId: String? = null,
     val activeZoneId: Int = 0,
     val darkThemeOverride: Boolean? = null,

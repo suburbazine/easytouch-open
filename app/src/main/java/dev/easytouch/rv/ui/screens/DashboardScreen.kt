@@ -40,6 +40,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import dev.easytouch.rv.mob.MobRole
 import dev.easytouch.rv.sensors.AlertSeverity
 import dev.easytouch.rv.ui.ThermostatUiState
 import dev.easytouch.rv.ui.ThermostatViewModel
@@ -47,6 +48,8 @@ import dev.easytouch.rv.ui.components.ConnectionStatusBar
 import dev.easytouch.rv.ui.components.ModeAndFanControlsCard
 import dev.easytouch.rv.ui.components.TemperatureDialCard
 import dev.easytouch.rv.ui.components.ZoneStrip
+import dev.easytouch.rv.ui.theme.BleEmerald
+import dev.easytouch.rv.ui.theme.CloudViolet
 import dev.easytouch.rv.ui.theme.FaultRed
 import dev.easytouch.rv.ui.theme.WarnGold
 
@@ -88,6 +91,84 @@ fun DashboardScreen(
             onReconnect = viewModel::reconnectNow,
             onOpenDiagnostics = onOpenDiagnosticsTab,
         )
+
+        // Multi-Operator Beacon (MOB Mode) live status & handoff control card
+        val mob = state.mobSnapshot
+        if (mob.enabled) {
+            val challenge = mob.incomingChallenge
+            if (mob.role == MobRole.YIELD_PENDING && challenge != null) {
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = WarnGold.copy(alpha = 0.20f),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "MOB Control Request: ${challenge.challengerName}",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = WarnGold,
+                        )
+                        Text(
+                            text = "Auto-yielding thermostat BLE slot in ${challenge.remainingSec}s unless you stay Primary.",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                            Button(onClick = viewModel::mobStayPrimary, modifier = Modifier.weight(1f)) {
+                                Text("Stay Primary")
+                            }
+                            OutlinedButton(onClick = viewModel::mobYieldNow, modifier = Modifier.weight(1f)) {
+                                Text("Yield Now")
+                            }
+                        }
+                    }
+                }
+            } else {
+                val mobColor = when (mob.role) {
+                    MobRole.PRIMARY -> BleEmerald
+                    MobRole.REQUESTING_HANDOFF -> WarnGold
+                    else -> CloudViolet
+                }
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    tonalElevation = 2.dp,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = mob.statusLine,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = mobColor,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            if (!state.hasBleAdvertisePermission) {
+                                Text(
+                                    text = "Grant Nearby Devices Advertise permission to broadcast MOB beacon",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = WarnGold,
+                                )
+                            }
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        when {
+                            !state.hasBleAdvertisePermission -> Button(onClick = onRequestBlePermissions) { Text("Grant") }
+                            mob.role == MobRole.PRIMARY -> OutlinedButton(onClick = viewModel::mobYieldNow) { Text("Release") }
+                            mob.role == MobRole.REQUESTING_HANDOFF -> OutlinedButton(onClick = viewModel::mobCancelRequest) { Text("Cancel") }
+                            mob.canRequestControl -> Button(onClick = viewModel::mobRequestPrimary) { Text("Take Control") }
+                        }
+                    }
+                }
+            }
+        }
 
         if (!state.hasBlePermissions) {
             Surface(

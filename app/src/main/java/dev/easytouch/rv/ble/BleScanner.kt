@@ -41,6 +41,15 @@ class BleScanner(
         }
     }
 
+    fun hasAdvertisePermission(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_ADVERTISE) ==
+                PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+    }
+
     fun isBluetoothEnabled(): Boolean = bluetoothManager?.adapter?.isEnabled == true
 
     fun requiredPermissions(): Array<String> =
@@ -48,6 +57,7 @@ class BleScanner(
             arrayOf(
                 Manifest.permission.BLUETOOTH_SCAN,
                 Manifest.permission.BLUETOOTH_CONNECT,
+                Manifest.permission.BLUETOOTH_ADVERTISE,
             )
         } else {
             arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)

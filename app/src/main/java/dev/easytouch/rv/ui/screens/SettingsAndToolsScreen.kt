@@ -62,6 +62,8 @@ import kotlin.math.roundToInt
 fun SettingsAndToolsScreen(
     state: ThermostatUiState,
     viewModel: ThermostatViewModel,
+    onRequestBlePermissions: () -> Unit = {},
+    onRequestNotificationPermission: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val prefs = state.preferences
@@ -447,6 +449,126 @@ fun SettingsAndToolsScreen(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text("Update Saved BLE Passcode")
+                }
+            }
+        }
+
+        // 3b. Multi-Operator Beacon (MOB Mode)
+        val mobCfg = prefs.mobConfig
+        val mobSnap = state.mobSnapshot
+        var mobNameDraft by remember(mobCfg.operatorName) { mutableStateOf(mobCfg.operatorName) }
+        Surface(
+            shape = RoundedCornerShape(22.dp),
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 2.dp,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    "Multi-Operator Beacon (MOB Mode)",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    "Share the thermostat's single BLE slot across multiple phones/tablets over local Bluetooth beacons (no Wi-Fi needed). A requesting operator notifies the active Primary and automatically assumes control if the Primary is AFK past the timeout.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                ToggleRow(
+                    title = "Enable MOB Mode",
+                    subtitle = if (mobCfg.enabled) mobSnap.statusLine else "Broadcast primary lease & allow cooperative handoffs",
+                    checked = mobCfg.enabled,
+                    onCheckedChange = { enabled ->
+                        viewModel.updateMobConfig { it.copy(enabled = enabled) }
+                    },
+                )
+                if (mobCfg.enabled) {
+                    if (!state.mobAdvertiserSupported) {
+                        Text(
+                            "This device's Bluetooth chip does not support BLE advertising; MOB listen-only Standby still works.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = FaultRed,
+                        )
+                    }
+                    if (!state.hasBleAdvertisePermission || !state.hasNotificationPermission) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            if (!state.hasBleAdvertisePermission) {
+                                Button(
+                                    onClick = onRequestBlePermissions,
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text("Grant BLE Advertise", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                            if (!state.hasNotificationPermission) {
+                                OutlinedButton(
+                                    onClick = onRequestNotificationPermission,
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text("Allow Alerts", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        }
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        OutlinedTextField(
+                            value = mobNameDraft,
+                            onValueChange = { mobNameDraft = it.take(8) },
+                            label = { Text("Operator Callsign (max 8 chars)") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                        OutlinedButton(onClick = {
+                            viewModel.updateMobConfig { it.copy(operatorName = mobNameDraft.trim().take(8)) }
+                        }) {
+                            Text("Save")
+                        }
+                    }
+                    Text(
+                        "AFK Handoff Notification Timeout: ${mobCfg.handoffTimeoutSeconds}s",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = BleEmerald,
+                    )
+                    Slider(
+                        value = mobCfg.handoffTimeoutSeconds.toFloat(),
+                        onValueChange = { v ->
+                            val sec = ((v / 5f).roundToInt() * 5).coerceIn(5, 60)
+                            viewModel.updateMobConfig { it.copy(handoffTimeoutSeconds = sec) }
+                        },
+                        valueRange = 5f..60f,
+                        steps = 10,
+                    )
+                    Text(
+                        "Stale Primary Lease Timeout: ${mobCfg.leaseTimeoutSeconds}s",
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                    Slider(
+                        value = mobCfg.leaseTimeoutSeconds.toFloat(),
+                        onValueChange = { v ->
+                            val sec = ((v / 5f).roundToInt() * 5).coerceIn(10, 60)
+                            viewModel.updateMobConfig { it.copy(leaseTimeoutSeconds = sec) }
+                        },
+                        valueRange = 10f..60f,
+                        steps = 9,
+                    )
+                    ToggleRow(
+                        title = "Auto-Request Primary When BLE Busy",
+                        subtitle = "Automatically send a MOB handoff request if another operator holds the BLE slot when you open the app",
+                        checked = mobCfg.autoRequestOnBusy,
+                        onCheckedChange = { auto ->
+                            viewModel.updateMobConfig { it.copy(autoRequestOnBusy = auto) }
+                        },
+                    )
                 }
             }
         }

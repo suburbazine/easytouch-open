@@ -9,6 +9,7 @@ import dev.easytouch.rv.data.ProtocolLogEntry
 import dev.easytouch.rv.data.ProtocolLogger
 import dev.easytouch.rv.data.SavedThermostat
 import dev.easytouch.rv.data.TransportPreference
+import dev.easytouch.rv.mob.MobPeerInfo
 import dev.easytouch.rv.protocol.AutoHeatCutoffConfig
 import dev.easytouch.rv.protocol.EasyTouchCodec
 import dev.easytouch.rv.protocol.EasyTouchConstants
@@ -83,6 +84,7 @@ class DesktopController(
     val bleAuthFailed: StateFlow<Boolean> = bleBridge.authFailed
     val sensorReadings: StateFlow<Map<String, BtSensorReading>> = bleBridge.sensorReadings
     val sensorScanActive: StateFlow<Boolean> = bleBridge.sensorScanActive
+    val mobPrimaryPeer: StateFlow<MobPeerInfo?> = bleBridge.mobPrimaryPeer
     val cycleTelemetry: StateFlow<Map<Int, ZoneCycleTelemetry>> = cycleTracker.telemetry
     val logs: StateFlow<List<ProtocolLogEntry>> = logger.entries
 

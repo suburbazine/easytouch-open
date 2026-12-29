@@ -8,6 +8,7 @@
         android:usesPermissionFlags="neverForLocation"
         tools:targetApi="s" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
 
     <!-- Android 8-11 (API 26-30) legacy BLE permissions -->
     <uses-permission
@@ -52,6 +53,11 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- MOB Mode Handoff Notification Actions (Stay Primary / Yield Now) -->
+        <receiver
+            android:name=".mob.MobNotificationActionReceiver"
+            android:exported="false" />
 
         <!-- Home Screen Thermostat Widget -->
         <receiver

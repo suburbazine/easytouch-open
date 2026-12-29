@@ -12,6 +12,8 @@ import dev.easytouch.rv.data.LogCategory
 import dev.easytouch.rv.data.ProtocolLogger
 import dev.easytouch.rv.data.SecureVault
 import dev.easytouch.rv.data.ThermostatRepository
+import dev.easytouch.rv.mob.MobBleAdvertiser
+import dev.easytouch.rv.mob.MobCodec
 import dev.easytouch.rv.sensors.BtEnvSensorScanner
 import dev.easytouch.rv.sensors.ClimateAlertNotifier
 import dev.easytouch.rv.transport.DualTransportArbiter
@@ -39,6 +41,8 @@ class EasyTouchApp : Application() {
         private set
     lateinit var envSensorScanner: BtEnvSensorScanner
         private set
+    lateinit var mobAdvertiser: MobBleAdvertiser
+        private set
     lateinit var alertNotifier: ClimateAlertNotifier
         private set
     lateinit var arbiter: DualTransportArbiter
@@ -49,11 +53,13 @@ class EasyTouchApp : Application() {
         logger = ProtocolLogger()
         vault = SecureVault(this)
         repository = ThermostatRepository(this)
+        ensureMobNodeIdentity()
         bleScanner = BleScanner(this, logger)
         bleTransport = BleThermostatTransport(this, bleScanner, logger)
         awsClient = MicroAirAwsClient(logger)
         cloudTransport = CloudMqttTransport(logger)
         envSensorScanner = BtEnvSensorScanner(this, bleScanner, logger)
+        mobAdvertiser = MobBleAdvertiser(this, bleScanner, logger)
         alertNotifier = ClimateAlertNotifier(this)
         arbiter = DualTransportArbiter(
             scope = appScope,
@@ -62,6 +68,7 @@ class EasyTouchApp : Application() {
             bleTransport = bleTransport,
             cloudTransport = cloudTransport,
             envSensorScanner = envSensorScanner,
+            mobAdvertiser = mobAdvertiser,
             alertNotifier = alertNotifier,
             logger = logger,
             onStatusPublished = { _, _ ->
@@ -74,15 +81,41 @@ class EasyTouchApp : Application() {
         ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
             override fun onStart(owner: LifecycleOwner) {
                 arbiter.onAppForeground()
-                if (repository.preferences.value.assignedSensors.isNotEmpty()) {
+                val prefs = repository.preferences.value
+                if (prefs.assignedSensors.isNotEmpty() || prefs.mobConfig.enabled) {
                     envSensorScanner.startListening(highDuty = false)
                 }
             }
 
             override fun onStop(owner: LifecycleOwner) {
                 arbiter.onAppBackground()
-                envSensorScanner.stopListening()
+                // Keep low-power passive listener alive while MOB Primary holds BLE in background
+                // so incoming HANDOFF_REQUEST beacons still wake/notify an AFK Primary operator!
+                val keepMobListening = repository.preferences.value.mobConfig.enabled &&
+                    arbiter.isBleConnectedPrimary()
+                if (!keepMobListening) {
+                    envSensorScanner.stopListening()
+                }
             }
         })
+    }
+
+    private fun ensureMobNodeIdentity() {
+        val cur = repository.preferences.value.mobConfig
+        if (cur.operatorId24 == 0 || cur.operatorName.isBlank()) {
+            val defaultName = android.os.Build.MODEL
+                .replace("SM-", "")
+                .replace(" ", "")
+                .take(8)
+                .ifBlank { "Op" }
+            repository.updatePreferences { prefs ->
+                prefs.copy(
+                    mobConfig = prefs.mobConfig.copy(
+                        operatorId24 = if (cur.operatorId24 == 0) MobCodec.generateOperatorId24() else cur.operatorId24,
+                        operatorName = cur.operatorName.ifBlank { defaultName },
+                    ),
+                )
+            }
+        }
     }
 }

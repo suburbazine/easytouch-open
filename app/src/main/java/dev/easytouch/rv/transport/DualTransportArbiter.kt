@@ -10,6 +10,10 @@ import dev.easytouch.rv.data.SavedThermostat
 import dev.easytouch.rv.data.SecureVault
 import dev.easytouch.rv.data.ThermostatRepository
 import dev.easytouch.rv.data.TransportPreference
+import dev.easytouch.rv.mob.MobAction
+import dev.easytouch.rv.mob.MobBleAdvertiser
+import dev.easytouch.rv.mob.MobCoordinator
+import dev.easytouch.rv.mob.MobSnapshot
 import dev.easytouch.rv.protocol.EasyTouchCodec
 import dev.easytouch.rv.protocol.EasyTouchConstants
 import dev.easytouch.rv.protocol.ExtraData
@@ -72,6 +76,7 @@ class DualTransportArbiter(
     val bleTransport: BleThermostatTransport,
     val cloudTransport: CloudMqttTransport,
     private val envSensorScanner: BtEnvSensorScanner? = null,
+    private val mobAdvertiser: MobBleAdvertiser? = null,
     private val alertNotifier: ClimateAlertNotifier? = null,
     private val logger: ProtocolLogger,
     private val onStatusPublished: (SavedThermostat, ThermostatStatus) -> Unit = { _, _ -> },
@@ -99,6 +104,7 @@ class DualTransportArbiter(
     val driftMonitor = ZoneDriftMonitor()
     val oatTracker = OatAirflowTracker()
     val oatSweepCoordinator = OatFanSweepCoordinator()
+    val mobCoordinator = MobCoordinator()
 
     private val _autoHeatDecisions = MutableStateFlow<Map<Int, AutoHeatDecision>>(emptyMap())
     val autoHeatDecisions: StateFlow<Map<Int, AutoHeatDecision>> = _autoHeatDecisions.asStateFlow()
@@ -115,9 +121,16 @@ class DualTransportArbiter(
     private val _resolvedOutdoorByZone = MutableStateFlow<Map<Int, ResolvedOutdoorTemp>>(emptyMap())
     val resolvedOutdoorByZone: StateFlow<Map<Int, ResolvedOutdoorTemp>> = _resolvedOutdoorByZone.asStateFlow()
 
+    private val _mobSnapshot = MutableStateFlow(MobSnapshot())
+    val mobSnapshot: StateFlow<MobSnapshot> = _mobSnapshot.asStateFlow()
+
+    private val _mobBanner = MutableStateFlow<String?>(null)
+    val mobBanner: StateFlow<String?> = _mobBanner.asStateFlow()
+
     private var supervisorJob: Job? = null
     private var backgroundGraceJob: Job? = null
     private var sweepTimerJob: Job? = null
+    private var mobTickJob: Job? = null
     @Volatile private var isForeground: Boolean = true
 
     val coalescer = CommandCoalescer(
@@ -146,14 +159,130 @@ class DualTransportArbiter(
         cloudTransport.onAsyncStatusReceived = { incoming ->
             acceptIncomingStatus(incoming)
         }
+        envSensorScanner?.onMobBeaconReceived = { frame, rssi ->
+            handleMobActions(mobCoordinator.onBeaconReceived(frame, rssi))
+        }
         scope.launch {
             bleTransport.state.collect { bleState ->
                 updateSnapshotFromStates(bleState = bleState)
+                refreshMobContext()
             }
         }
         scope.launch {
             cloudTransport.state.collect { cloudState ->
                 updateSnapshotFromStates(cloudState = cloudState)
+            }
+        }
+        refreshMobContext()
+    }
+
+    fun isBleConnectedPrimary(): Boolean = bleTransport.state.value.isConnected
+
+    fun consumeMobBanner() {
+        _mobBanner.value = null
+    }
+
+    fun refreshMobContext() {
+        val prefs = repository.preferences.value
+        val active = repository.activeThermostat()
+        val key = active?.bleMac?.takeIf { it.isNotBlank() } ?: active?.serial.orEmpty()
+        val anyVirtualActive = active?.zoneVirtualControl?.values?.any { it.enabled } == true
+        val actions = mobCoordinator.updateContext(
+            newConfig = prefs.mobConfig,
+            thermostatKey = key,
+            isBleConnected = bleTransport.state.value.isConnected,
+            isVirtualControlActive = anyVirtualActive,
+            isAppForeground = isForeground,
+        )
+        handleMobActions(actions)
+        if (prefs.mobConfig.enabled) {
+            envSensorScanner?.startListening(highDuty = false)
+            ensureMobTickRunning()
+        } else {
+            mobTickJob?.cancel()
+            mobTickJob = null
+        }
+    }
+
+    fun mobRequestPrimaryControl() {
+        handleMobActions(mobCoordinator.requestPrimaryControl())
+        ensureMobTickRunning()
+    }
+
+    fun mobCancelHandoffRequest() {
+        handleMobActions(mobCoordinator.cancelHandoffRequest())
+    }
+
+    fun mobStayPrimary() {
+        handleMobActions(mobCoordinator.stayPrimary())
+    }
+
+    fun mobYieldNow() {
+        handleMobActions(mobCoordinator.yieldNow(autoExpired = false))
+    }
+
+    private fun ensureMobTickRunning() {
+        if (mobTickJob?.isActive == true) return
+        mobTickJob = scope.launch {
+            while (isActive && repository.preferences.value.mobConfig.enabled) {
+                delay(1_000L)
+                handleMobActions(mobCoordinator.tick())
+            }
+        }
+    }
+
+    private fun handleMobActions(actions: List<MobAction>) {
+        _mobSnapshot.value = mobCoordinator.snapshot()
+        for (action in actions) {
+            when (action) {
+                is MobAction.StartAdvertising -> mobAdvertiser?.startAdvertising(action.frame)
+                MobAction.StopAdvertising -> mobAdvertiser?.stopAdvertising()
+                is MobAction.NotifyIncomingChallenge -> {
+                    logger.i(LogCategory.ARBITER, "MOB handoff challenge from ${action.challenge.challengerName} (${action.challenge.timeoutSec}s)")
+                    alertNotifier?.showMobHandoffChallenge(action.challenge)
+                }
+                MobAction.DismissChallengeNotification -> alertNotifier?.cancelMobHandoffChallenge()
+                is MobAction.ReleaseThermostatBle -> {
+                    logger.i(LogCategory.ARBITER, "MOB releasing thermostat BLE: ${action.reason}")
+                    scope.launch {
+                        supervisorJob?.cancel()
+                        supervisorJob = null
+                        restoreIdleVirtualZonesBeforeDisconnect()
+                        bleTransport.disconnect(action.reason)
+                        if (!isForeground && repository.preferences.value.assignedSensors.isEmpty()) {
+                            envSensorScanner?.stopListening()
+                        }
+                        setRoute(ActiveRoute.NONE)
+                        // Resume supervisor so Cloud fallback or post-yield Standby stays clean
+                        val dev = repository.activeThermostat()
+                        if (dev != null) {
+                            supervisorJob = scope.launch { runSupervisorLoop(dev.id) }
+                        }
+                    }
+                }
+                is MobAction.AssumePrimaryBle -> {
+                    logger.i(LogCategory.ARBITER, "MOB assuming Primary BLE: ${action.reason}")
+                    startForActiveThermostat()
+                }
+                is MobAction.Banner -> _mobBanner.value = action.message
+            }
+        }
+    }
+
+    private suspend fun restoreIdleVirtualZonesBeforeDisconnect() {
+        val activeDev = repository.activeThermostat() ?: return
+        val curStatus = _liveStatus.value ?: return
+        if (_transportSnapshot.value.activeRoute == ActiveRoute.NONE) return
+        for ((zId, z) in curStatus.zones) {
+            val vCfg = activeDev.virtualControlFor(zId)
+            if (!vCfg.enabled) continue
+            val state = z.activeState(curStatus.systemPower)
+            val isRunningCycle = state == dev.easytouch.rv.protocol.HvacActiveState.HEATING ||
+                state == dev.easytouch.rv.protocol.HvacActiveState.COOLING
+            if (isRunningCycle) continue
+            val restore = virtualZoneController.buildRestoreTargetChanges(z, vCfg)
+            if (restore.isNotEmpty()) {
+                sendRawChange(EasyTouchCodec.buildChange(zId, restore))
             }
         }
     }
@@ -190,6 +319,7 @@ class DualTransportArbiter(
         isForeground = true
         backgroundGraceJob?.cancel()
         backgroundGraceJob = null
+        refreshMobContext()
         val device = repository.activeThermostat() ?: return
         if (supervisorJob == null || supervisorJob?.isActive != true) {
             logger.i(LogCategory.ARBITER, "App foregrounded — resuming thermostat connection")
@@ -199,6 +329,7 @@ class DualTransportArbiter(
 
     fun onAppBackground() {
         isForeground = false
+        refreshMobContext()
         val prefs = repository.preferences.value
         if (!prefs.politeBleRelease) return
         val graceSec = prefs.politeReleaseGraceSeconds.coerceAtLeast(0)
@@ -237,6 +368,8 @@ class DualTransportArbiter(
                 supervisorJob = null
                 bleTransport.disconnect("polite background release")
                 cloudTransport.disconnect()
+                mobAdvertiser?.stopAdvertising()
+                envSensorScanner?.stopListening()
                 _transportSnapshot.value = _transportSnapshot.value.copy(
                     activeRoute = ActiveRoute.NONE,
                     statusLine = "Paused in background (BLE released)",
@@ -361,9 +494,24 @@ class DualTransportArbiter(
                 cloudCreds.certPem.isNotBlank() &&
                 prefs.transportPreference != TransportPreference.BLE_ONLY
 
-            // 1) Local-first BLE attempt
+            // 1) Local-first BLE attempt (respecting MOB Mode primary lease!)
             val bleMac = device.bleMac
-            if (canBle && !bleMac.isNullOrBlank()) {
+            if (mobCoordinator.shouldAutoRequestNow()) {
+                mobRequestPrimaryControl()
+            }
+            val deferToMobPrimary = mobCoordinator.shouldDeferBleToPrimary()
+            if (deferToMobPrimary && !canCloud) {
+                setRoute(ActiveRoute.NONE)
+                val snap = mobCoordinator.snapshot()
+                _transportSnapshot.value = _transportSnapshot.value.copy(
+                    statusLine = snap.statusLine,
+                    detailHint = "Tap Take Control to request handoff from active operator",
+                    isConnecting = snap.role == dev.easytouch.rv.mob.MobRole.REQUESTING_HANDOFF,
+                )
+                delay(2_000L)
+                continue
+            }
+            if (canBle && !bleMac.isNullOrBlank() && !deferToMobPrimary) {
                 val blePass = vault.getBlePasscode(bleMac)
                 val email = cloudCreds?.canonicalEmail
                 val connected = bleTransport.connect(
@@ -417,6 +565,13 @@ class DualTransportArbiter(
                     // Halt auto-retry loop until user corrects passcode!
                     setRoute(ActiveRoute.NONE)
                     return
+                } else if (
+                    bleTransport.state.value is BleConnectionState.BusyByOtherClient &&
+                    prefs.mobConfig.enabled &&
+                    prefs.mobConfig.autoRequestOnBusy &&
+                    mobCoordinator.snapshot().activePrimary != null
+                ) {
+                    mobRequestPrimaryControl()
                 }
             }
 
@@ -895,6 +1050,9 @@ class DualTransportArbiter(
         supervisorJob?.cancel()
         backgroundGraceJob?.cancel()
         sweepTimerJob?.cancel()
+        mobTickJob?.cancel()
+        mobAdvertiser?.stopAdvertising()
+        alertNotifier?.cancelMobHandoffChallenge()
         coalescer.cancelAll()
         bleTransport.disconnect("shutdown")
         cloudTransport.disconnect()
