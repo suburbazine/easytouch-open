@@ -40,6 +40,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
@@ -178,6 +179,14 @@ class DualTransportArbiter(
 
     fun isBleConnectedPrimary(): Boolean = bleTransport.state.value.isConnected
 
+    fun isSupervisorRunning(): Boolean = supervisorJob?.isActive == true
+
+    private fun effectiveRoute(): ActiveRoute = when {
+        bleTransport.state.value.isConnected -> ActiveRoute.BLE
+        cloudTransport.state.value is CloudConnectionState.Connected -> ActiveRoute.CLOUD
+        else -> _transportSnapshot.value.activeRoute
+    }
+
     fun consumeMobBanner() {
         _mobBanner.value = null
     }
@@ -272,7 +281,7 @@ class DualTransportArbiter(
     private suspend fun restoreIdleVirtualZonesBeforeDisconnect() {
         val activeDev = repository.activeThermostat() ?: return
         val curStatus = _liveStatus.value ?: return
-        if (_transportSnapshot.value.activeRoute == ActiveRoute.NONE) return
+        if (effectiveRoute() == ActiveRoute.NONE) return
         for ((zId, z) in curStatus.zones) {
             val vCfg = activeDev.virtualControlFor(zId)
             if (!vCfg.enabled) continue
@@ -346,7 +355,7 @@ class DualTransportArbiter(
                 // cycle mid-burn (which causes short-cycling when the user briefly leaves the app!).
                 val activeDev = repository.activeThermostat()
                 val curStatus = _liveStatus.value
-                if (activeDev != null && curStatus != null && _transportSnapshot.value.activeRoute != ActiveRoute.NONE) {
+                if (activeDev != null && curStatus != null && effectiveRoute() != ActiveRoute.NONE) {
                     for ((zId, z) in curStatus.zones) {
                         val vCfg = activeDev.virtualControlFor(zId)
                         if (!vCfg.enabled) continue
@@ -371,11 +380,13 @@ class DualTransportArbiter(
                 cloudTransport.disconnect()
                 mobAdvertiser?.stopAdvertising()
                 envSensorScanner?.stopListening()
-                _transportSnapshot.value = _transportSnapshot.value.copy(
-                    activeRoute = ActiveRoute.NONE,
-                    statusLine = "Paused in background (BLE released)",
-                    isConnecting = false,
-                )
+                _transportSnapshot.update {
+                    it.copy(
+                        activeRoute = ActiveRoute.NONE,
+                        statusLine = "Paused in background (BLE released)",
+                        isConnecting = false,
+                    )
+                }
             }
         }
     }
@@ -389,8 +400,7 @@ class DualTransportArbiter(
     }
 
     suspend fun refreshNow(forceBypassSettle: Boolean = false) {
-        val route = _transportSnapshot.value.activeRoute
-        val status = when (route) {
+        val status = when (effectiveRoute()) {
             ActiveRoute.BLE -> bleTransport.fetchStatus()
             ActiveRoute.CLOUD -> cloudTransport.fetchStatus()
             ActiveRoute.NONE -> null
@@ -401,7 +411,7 @@ class DualTransportArbiter(
     }
 
     suspend fun fetchExtraData(zoneId: Int): ExtraData? {
-        val data = when (_transportSnapshot.value.activeRoute) {
+        val data = when (effectiveRoute()) {
             ActiveRoute.BLE -> bleTransport.fetchExtraData(zoneId)
             ActiveRoute.CLOUD -> cloudTransport.fetchExtraData(zoneId)
             ActiveRoute.NONE -> null
@@ -424,7 +434,7 @@ class DualTransportArbiter(
     suspend fun refreshAllRoofConfigs(): Map<Int, ZoneConfig> {
         val device = repository.activeThermostat() ?: return emptyMap()
         val allZones = (0 until EasyTouchConstants.MAX_CONFIG_ZONES).toList()
-        val fetched = when (_transportSnapshot.value.activeRoute) {
+        val fetched = when (effectiveRoute()) {
             ActiveRoute.BLE -> bleTransport.fetchZoneConfigs(allZones)
             ActiveRoute.CLOUD -> cloudTransport.fetchZoneConfigs(allZones)
             ActiveRoute.NONE -> emptyMap()
@@ -439,7 +449,7 @@ class DualTransportArbiter(
     }
 
     suspend fun syncClockAndLocation(lat: String? = null, lon: String? = null): Boolean {
-        return when (_transportSnapshot.value.activeRoute) {
+        return when (effectiveRoute()) {
             ActiveRoute.BLE -> bleTransport.fetchStatus(syncClock = true) != null
             ActiveRoute.CLOUD -> {
                 val email = vault.getCloudCredentials()?.canonicalEmail
@@ -450,21 +460,21 @@ class DualTransportArbiter(
         }
     }
 
-    suspend fun fetchScheduleDay(dayIndex: Int): ScheduleDay? = when (_transportSnapshot.value.activeRoute) {
+    suspend fun fetchScheduleDay(dayIndex: Int): ScheduleDay? = when (effectiveRoute()) {
         ActiveRoute.BLE -> bleTransport.fetchScheduleDay(dayIndex)
         ActiveRoute.CLOUD -> cloudTransport.fetchScheduleDay(dayIndex)
         ActiveRoute.NONE -> null
     }
 
     suspend fun saveScheduleDay(dayIndex: Int, events: List<ScheduleEvent>): Boolean =
-        when (_transportSnapshot.value.activeRoute) {
+        when (effectiveRoute()) {
             ActiveRoute.BLE -> bleTransport.saveScheduleDay(dayIndex, events)
             ActiveRoute.CLOUD -> cloudTransport.saveScheduleDay(dayIndex, events)
             ActiveRoute.NONE -> false
         }
 
     suspend fun scanWifiSsids(): List<String> =
-        if (_transportSnapshot.value.activeRoute == ActiveRoute.BLE) bleTransport.scanWifiSsids() else emptyList()
+        if (effectiveRoute() == ActiveRoute.BLE) bleTransport.scanWifiSsids() else emptyList()
 
     suspend fun provisionWifi(ssid: String, password: String): Boolean =
         sendRawChange(EasyTouchCodec.buildWifiProvision(ssid, password))
@@ -474,10 +484,14 @@ class DualTransportArbiter(
     suspend fun sendCalibrate(): Boolean = sendRawChange(EasyTouchCodec.buildCalibrate())
 
     private suspend fun sendRawChange(json: String): Boolean {
-        return when (_transportSnapshot.value.activeRoute) {
+        val route = effectiveRoute()
+        return when (route) {
             ActiveRoute.BLE -> bleTransport.sendChangeJson(json)
             ActiveRoute.CLOUD -> cloudTransport.sendChangeJson(json)
-            ActiveRoute.NONE -> false
+            ActiveRoute.NONE -> {
+                logger.w(LogCategory.ARBITER, "Change dropped (no active BLE/Cloud transport): $json")
+                false
+            }
         }
     }
 
@@ -504,11 +518,13 @@ class DualTransportArbiter(
             if (deferToMobPrimary && !canCloud) {
                 setRoute(ActiveRoute.NONE)
                 val snap = mobCoordinator.snapshot()
-                _transportSnapshot.value = _transportSnapshot.value.copy(
-                    statusLine = snap.statusLine,
-                    detailHint = "Tap Take Control to request handoff from active operator",
-                    isConnecting = snap.role == dev.easytouch.rv.mob.MobRole.REQUESTING_HANDOFF,
-                )
+                _transportSnapshot.update {
+                    it.copy(
+                        statusLine = snap.statusLine,
+                        detailHint = "Tap Take Control to request handoff from active operator",
+                        isConnecting = snap.role == dev.easytouch.rv.mob.MobRole.REQUESTING_HANDOFF,
+                    )
+                }
                 delay(2_000L)
                 continue
             }
@@ -661,7 +677,7 @@ class DualTransportArbiter(
             return
         }
         _liveStatus.value = coalescer.applyOptimisticOverlay(status)
-        _transportSnapshot.value = _transportSnapshot.value.copy(lastSyncedAtMs = status.receivedAtMs)
+        _transportSnapshot.update { it.copy(lastSyncedAtMs = status.receivedAtMs) }
         cycleTracker.record(status)
         val oatCfg = repository.preferences.value.oatAirflowConfig
         _zoneOatSnapshots.value = oatTracker.recordStatus(
@@ -707,7 +723,7 @@ class DualTransportArbiter(
     }
 
     private fun tickOatSweep(device: SavedThermostat, status: ThermostatStatus) {
-        if (_transportSnapshot.value.activeRoute == ActiveRoute.NONE) return
+        if (effectiveRoute() == ActiveRoute.NONE) return
         val prefs = repository.preferences.value
         val hasBtExt = resolveBtExteriorTempF() != null
         val modelPrefix = status.modelPrefix.ifBlank { device.modelPrefix }
@@ -862,7 +878,7 @@ class DualTransportArbiter(
             if (assignedForZone.isNotEmpty() || vCfg.enabled) {
                 nextVirtuals[zoneId] = vOut.snapshot
             }
-            if (vOut.changesToSend.isNotEmpty() && _transportSnapshot.value.activeRoute != ActiveRoute.NONE) {
+            if (vOut.changesToSend.isNotEmpty() && effectiveRoute() != ActiveRoute.NONE) {
                 logger.i(
                     LogCategory.ARBITER,
                     "Virtual zone Z${zoneId + 1} -> ${vOut.changesToSend} (${vOut.snapshot.summary})",
@@ -976,7 +992,7 @@ class DualTransportArbiter(
     }
 
     private fun setRoute(route: ActiveRoute) {
-        _transportSnapshot.value = _transportSnapshot.value.copy(activeRoute = route)
+        _transportSnapshot.update { it.copy(activeRoute = route) }
         updateSnapshotFromStates()
     }
 
@@ -984,71 +1000,79 @@ class DualTransportArbiter(
         bleState: BleConnectionState = bleTransport.state.value,
         cloudState: CloudConnectionState = cloudTransport.state.value,
     ) {
-        val cur = _transportSnapshot.value
-        val route = cur.activeRoute
-        val statusLine: String
-        val hint: String?
-        val isConnecting: Boolean
-        val needsPass: Boolean
+        _transportSnapshot.update { cur ->
+            val route = when {
+                bleState.isConnected -> ActiveRoute.BLE
+                cloudState is CloudConnectionState.Connected -> ActiveRoute.CLOUD
+                cur.activeRoute == ActiveRoute.BLE && !bleState.isConnected -> ActiveRoute.NONE
+                cur.activeRoute == ActiveRoute.CLOUD && cloudState !is CloudConnectionState.Connected -> ActiveRoute.NONE
+                else -> cur.activeRoute
+            }
+            val statusLine: String
+            val hint: String?
+            val isConnecting: Boolean
+            val needsPass: Boolean
 
-        when (route) {
-            ActiveRoute.BLE -> {
-                statusLine = bleState.shortLabel()
-                hint = if (bleState is BleConnectionState.Connected) {
-                    "MTU ${bleState.mtu} · ${if (bleState.writeNoResponse) "NoResp" else "Ack"} · ${if (bleState.notifyEnabled) "Notify" else "ReadPoll"}"
-                } else null
-                isConnecting = !bleState.isConnected
-                needsPass = false
+            when (route) {
+                ActiveRoute.BLE -> {
+                    statusLine = bleState.shortLabel()
+                    hint = if (bleState is BleConnectionState.Connected) {
+                        "MTU ${bleState.mtu} · ${if (bleState.writeNoResponse) "NoResp" else "Ack"} · ${if (bleState.notifyEnabled) "Notify" else "ReadPoll"}"
+                    } else null
+                    isConnecting = !bleState.isConnected
+                    needsPass = false
+                }
+                ActiveRoute.CLOUD -> {
+                    statusLine = when (cloudState) {
+                        CloudConnectionState.Connected -> "Cloud · Wi-Fi"
+                        CloudConnectionState.Connecting -> "Cloud Connecting…"
+                        is CloudConnectionState.Error -> "Cloud Error"
+                        else -> "Cloud Offline"
+                    }
+                    hint = when {
+                        bleState is BleConnectionState.BusyByOtherClient -> "Using Cloud (BLE busy by another client)"
+                        bleState is BleConnectionState.OutOfRange -> "Using Cloud (out of BLE range)"
+                        cloudState is CloudConnectionState.Error -> cloudState.detail
+                        else -> "Persistent mTLS AWS IoT"
+                    }
+                    isConnecting = cloudState is CloudConnectionState.Connecting
+                    needsPass = false
+                }
+                ActiveRoute.NONE -> {
+                    statusLine = when {
+                        bleState !is BleConnectionState.Idle -> bleState.shortLabel()
+                        cloudState is CloudConnectionState.Connecting -> "Cloud Connecting…"
+                        cloudState is CloudConnectionState.Error -> "Cloud Error"
+                        else -> "Disconnected"
+                    }
+                    hint = when (bleState) {
+                        is BleConnectionState.AuthFailed -> bleState.message
+                        is BleConnectionState.BusyByOtherClient -> bleState.detail
+                        is BleConnectionState.OutOfRange -> bleState.detail
+                        is BleConnectionState.Error -> bleState.detail
+                        BleConnectionState.PermissionRequired -> "Grant Nearby Devices permission (no Location needed)"
+                        BleConnectionState.BluetoothOff -> "Enable Bluetooth or use Cloud Wi-Fi"
+                        else -> (cloudState as? CloudConnectionState.Error)?.detail
+                    }
+                    isConnecting = bleState is BleConnectionState.Scanning ||
+                        bleState is BleConnectionState.Connecting ||
+                        bleState is BleConnectionState.Negotiating ||
+                        bleState is BleConnectionState.Authenticating ||
+                        cloudState is CloudConnectionState.Connecting
+                    needsPass = bleState is BleConnectionState.AuthFailed
+                }
             }
-            ActiveRoute.CLOUD -> {
-                statusLine = when (cloudState) {
-                    CloudConnectionState.Connected -> "Cloud · Wi-Fi"
-                    CloudConnectionState.Connecting -> "Cloud Connecting…"
-                    is CloudConnectionState.Error -> "Cloud Error"
-                    else -> "Cloud Offline"
-                }
-                hint = when {
-                    bleState is BleConnectionState.BusyByOtherClient -> "Using Cloud (BLE busy by another client)"
-                    bleState is BleConnectionState.OutOfRange -> "Using Cloud (out of BLE range)"
-                    cloudState is CloudConnectionState.Error -> cloudState.detail
-                    else -> "Persistent mTLS AWS IoT"
-                }
-                isConnecting = cloudState is CloudConnectionState.Connecting
-                needsPass = false
-            }
-            ActiveRoute.NONE -> {
-                statusLine = when {
-                    bleState !is BleConnectionState.Idle -> bleState.shortLabel()
-                    cloudState is CloudConnectionState.Connecting -> "Cloud Connecting…"
-                    cloudState is CloudConnectionState.Error -> "Cloud Error"
-                    else -> "Disconnected"
-                }
-                hint = when (bleState) {
-                    is BleConnectionState.AuthFailed -> bleState.message
-                    is BleConnectionState.BusyByOtherClient -> bleState.detail
-                    is BleConnectionState.OutOfRange -> bleState.detail
-                    is BleConnectionState.Error -> bleState.detail
-                    BleConnectionState.PermissionRequired -> "Grant Nearby Devices permission (no Location needed)"
-                    BleConnectionState.BluetoothOff -> "Enable Bluetooth or use Cloud Wi-Fi"
-                    else -> (cloudState as? CloudConnectionState.Error)?.detail
-                }
-                isConnecting = bleState is BleConnectionState.Scanning ||
-                    bleState is BleConnectionState.Connecting ||
-                    bleState is BleConnectionState.Negotiating ||
-                    bleState is BleConnectionState.Authenticating ||
-                    cloudState is CloudConnectionState.Connecting
-                needsPass = bleState is BleConnectionState.AuthFailed
-            }
+
+            cur.copy(
+                activeRoute = route,
+                bleState = bleState,
+                cloudState = cloudState,
+                statusLine = statusLine,
+                detailHint = hint,
+                isConnecting = isConnecting,
+                requiresPasscodePrompt = needsPass,
+            )
         }
-
-        _transportSnapshot.value = cur.copy(
-            bleState = bleState,
-            cloudState = cloudState,
-            statusLine = statusLine,
-            detailHint = hint,
-            isConnecting = isConnecting,
-            requiresPasscodePrompt = needsPass,
-        )
     }
 
     suspend fun shutdown() {

@@ -305,7 +305,7 @@ class ThermostatViewModel(application: Application) : AndroidViewModel(applicati
     )
 
     init {
-        if (repo.activeThermostat() != null) {
+        if (repo.activeThermostat() != null && !arbiter.isSupervisorRunning()) {
             arbiter.startForActiveThermostat()
         }
         viewModelScope.launch {
