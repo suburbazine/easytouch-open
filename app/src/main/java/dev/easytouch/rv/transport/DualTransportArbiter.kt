@@ -319,6 +319,7 @@ class DualTransportArbiter(
         isForeground = true
         backgroundGraceJob?.cancel()
         backgroundGraceJob = null
+        virtualZoneController.markWarmupStart()
         refreshMobContext()
         val device = repository.activeThermostat() ?: return
         if (supervisorJob == null || supervisorJob?.isActive != true) {

@@ -61,6 +61,12 @@ class VirtualZoneController(
     private val lastTransitionMsByZone = mutableMapOf<Int, Long>()
     private val lastFanStageMsByZone = mutableMapOf<Int, Long>()
     private val lastCommandMsByZone = mutableMapOf<Int, Long>()
+    private val warmupStartMsByZone = mutableMapOf<Int, Long>()
+
+    fun markWarmupStart() {
+        val now = clockMs()
+        warmupStartMsByZone.keys.forEach { warmupStartMsByZone[it] = now }
+    }
 
     fun evaluate(
         zone: ZoneStatus,
@@ -109,7 +115,34 @@ class VirtualZoneController(
         }
 
         // Stale-sensor safety fallback: restore true target to wall unit and pause control!
+        // During the first 60s after app launch/foreground, passive BLE sensors (e.g. Aranet) may
+        // not have emitted their first advertisement yet — hold wall SP untouched during warmup
+        // so an active heat/cool cycle is never prematurely chopped off!
         if (effTempF == null) {
+            val warmupStart = warmupStartMsByZone.getOrPut(zone.zoneId) { now }
+            val inStartupWarmup = zoneReadings.isEmpty() && (now - warmupStart) < STARTUP_WARMUP_GRACE_MS
+            if (inStartupWarmup) {
+                return VirtualControlOutput(
+                    snapshot = VirtualZoneSnapshot(
+                        zoneId = zone.zoneId,
+                        remoteTempF = null,
+                        remoteHumidity = aggregatedHum,
+                        effectiveTempF = null,
+                        exteriorTempF = exteriorTempF,
+                        co2Ppm = aggregatedCo2,
+                        radonBqM3 = aggregatedRadon,
+                        pressureHpa = aggregatedPres,
+                        activeGapF = virtualCfg.mildGapF,
+                        demandState = VirtualDemandState.INACTIVE,
+                        commandedWallSpF = null,
+                        dynamicFanLabel = null,
+                        sensorCount = 0,
+                        isStale = false,
+                        summary = "Waiting for BT sensor beacon…",
+                    ),
+                    changesToSend = emptyMap(),
+                )
+            }
             callingByZone.remove(zone.zoneId)
             activeBandByZone.remove(zone.zoneId)
             val restoreChanges = buildRestoreTargetChanges(zone, virtualCfg)
@@ -134,6 +167,8 @@ class VirtualZoneController(
                 changesToSend = restoreChanges,
             )
         }
+        // Once a fresh reading has arrived, clear startup warmup grace for this zone
+        warmupStartMsByZone[zone.zoneId] = Long.MIN_VALUE / 2
 
         val modeCat = zone.mode?.category ?: ModeCategory.OFF
         if (modeCat == ModeCategory.OFF || modeCat == ModeCategory.FAN) {
@@ -478,17 +513,20 @@ class VirtualZoneController(
             lastTransitionMsByZone.clear()
             lastFanStageMsByZone.clear()
             lastCommandMsByZone.clear()
+            warmupStartMsByZone.clear()
         } else {
             callingByZone.remove(zoneId)
             activeBandByZone.remove(zoneId)
             lastTransitionMsByZone.remove(zoneId)
             lastFanStageMsByZone.remove(zoneId)
             lastCommandMsByZone.remove(zoneId)
+            warmupStartMsByZone.remove(zoneId)
         }
     }
 
     companion object {
         private const val MIN_CMD_INTERVAL_MS = 20_000L
         private const val FAN_STAGE_DWELL_MS = 3 * 60_000L
+        private const val STARTUP_WARMUP_GRACE_MS = 60_000L
     }
 }

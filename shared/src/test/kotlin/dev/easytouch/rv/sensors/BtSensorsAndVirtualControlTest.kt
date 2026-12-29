@@ -269,4 +269,26 @@ class BtSensorsAndVirtualControlTest {
         assertEquals(VirtualDemandState.SATISFIED, outStop.snapshot.demandState)
         assertEquals(58, outStop.changesToSend["autoHeat_sp"])
     }
+
+    @Test
+    fun `VirtualZoneController holds wall SP untouched during startup BT sensor warmup`() {
+        var now = 30_000_000L
+        val ctrl = VirtualZoneController(clockMs = { now })
+        val zCfg = ZoneConfig.fallbackFor(0, "350")
+        val vCfg = ZoneVirtualControlConfig(enabled = true, targetAutoHeatF = 60, targetAutoCoolF = 67)
+        val zHeating = EasyTouchCodec.parseStatus(
+            """{"SN":"350000001","PRM":[0,12,59,68],"Z_sts":{"0":[64,67,66,62,72,45,0,67,67,67,11,67,61,30,0,60]}}""",
+        )!!.zones[0]!!
+
+        // At t=0 (app just launched before first Aranet adv arrives): MUST NOT overwrite autoHeat_sp=64 -> 60!
+        val outWarmup = ctrl.evaluate(zHeating, zCfg, "350", vCfg, emptyList(), exteriorTempF = null)
+        assertTrue("Must not overwrite wall SP during startup warmup", outWarmup.changesToSend.isEmpty())
+        assertEquals(VirtualDemandState.INACTIVE, outWarmup.snapshot.demandState)
+
+        // Past 60s with still zero BT advertisements: now safely falls back to wall target (60F)
+        now += 65_000L
+        val outFallback = ctrl.evaluate(zHeating, zCfg, "350", vCfg, emptyList(), exteriorTempF = null)
+        assertEquals(VirtualDemandState.STALE_FALLBACK, outFallback.snapshot.demandState)
+        assertEquals(60, outFallback.changesToSend["autoHeat_sp"])
+    }
 }

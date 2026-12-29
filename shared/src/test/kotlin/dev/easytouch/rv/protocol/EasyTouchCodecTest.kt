@@ -128,6 +128,7 @@ class EasyTouchCodecTest {
         assertEquals("eleFan", FanEncoding.fanChangeKeyForMode(5, modelPrefix = "350"))
         assertEquals("eleFan", FanEncoding.fanChangeKeyForMode(5, modelPrefix = "352"))
         assertEquals("autoFan", FanEncoding.fanChangeKeyForMode(11, modelPrefix = "350"))
+        assertEquals("gasFan", FanEncoding.fanChangeKeyForMode(3, modelPrefix = "350"))
         assertEquals("gasFan", FanEncoding.fanChangeKeyForMode(4, modelPrefix = "350"))
 
         // Auto Furnace (11) syncs gasFan for speeds permitted by FA[4]=99 (0x63: Cycled/Manual/Off, no Full Auto)

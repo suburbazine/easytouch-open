@@ -48,8 +48,8 @@ object FanEncoding {
     fun fanChangeKeyForMode(modeNum: Int, modelPrefix: String = ""): String? = when (modeNum) {
         1 -> "fanOnly"
         2 -> "coolFan"
-        4 -> "gasFan"
-        3, 5, 7, 12 -> "eleFan"
+        3, 4 -> "gasFan"
+        5, 7, 12 -> "eleFan"
         8, 9, 10, 11 -> "autoFan"
         else -> null // Off (0), Dry (6), Zone Off (16) have no fan key
     }
@@ -57,8 +57,8 @@ object FanEncoding {
     fun fanStatusValueForMode(zone: ZoneStatus, modelPrefix: String = ""): Int? = when (zone.modeNum) {
         1 -> zone.fanOnlyRaw
         2 -> zone.coolFanRaw
-        4 -> zone.gasFanRaw
-        3, 5, 7, 12 -> zone.eleFanRaw
+        3, 4 -> zone.gasFanRaw
+        5, 7, 12 -> zone.eleFanRaw
         8, 9, 10, 11 -> zone.autoFanRaw
         else -> null
     }
