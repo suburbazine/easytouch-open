@@ -637,13 +637,20 @@ class ThermostatViewModel(application: Application) : AndroidViewModel(applicati
     fun selectFanOption(option: FanEncoding.FanOption) {
         val st = uiState.value
         val zone = st.activeZoneStatus ?: return
+        val cfg = st.effectiveZoneConfig
         val prefix = st.status?.modelPrefix?.ifBlank { st.activeThermostat?.modelPrefix.orEmpty() }.orEmpty()
         val key = FanEncoding.fanChangeKeyForMode(zone.modeNum, prefix) ?: return
-        arbiter.enqueueChange(
-            zone.zoneId,
-            mapOf(key to FanEncoding.sanitizeForWrite(option.rawValue)),
-            immediate = true,
-        )
+        val sanitized = FanEncoding.sanitizeForWrite(option.rawValue)
+        val changes = linkedMapOf<String, Any>(key to sanitized)
+        // In Auto Furnace (mode 11), also keep gasFan synced when the selected value is valid for FA[4]
+        // (e.g. Cycled Low/Med/High or Manual Low/Med/High) so autoFan and gasFan don't diverge!
+        if (zone.modeNum == EasyTouchMode.AUTO_FURNACE.code) {
+            val gasFa = cfg.faForMode(EasyTouchMode.FURNACE.code, prefix)
+            if (FanEncoding.availableOptions(gasFa).any { it.rawValue == sanitized }) {
+                changes["gasFan"] = sanitized
+            }
+        }
+        arbiter.enqueueChange(zone.zoneId, changes, immediate = true)
     }
 
     fun setSystemPower(on: Boolean) {

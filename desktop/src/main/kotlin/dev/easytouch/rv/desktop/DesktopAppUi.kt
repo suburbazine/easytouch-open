@@ -591,16 +591,6 @@ private fun ControlScreen(controller: DesktopController, onOpenDevices: () -> Un
                                     )
                                 }
                             }
-                            val isFurnaceMode = modeNum in setOf(3, 4, 11, 13)
-                            val isCycledOrAuto = currentFanRaw != null &&
-                                ((currentFanRaw and FanEncoding.FAN_CYCLED) != 0 || (currentFanRaw and FanEncoding.FAN_AUTO) != 0)
-                            if (isFurnaceMode && isCycledOrAuto) {
-                                Text(
-                                    "Cycled/Auto roof fan runs only with A/C or Heat Pump — ${fuelProfile.fullLabel} uses its own blowers (pick Low/Med/High for continuous roof circulation).",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
                         }
                     }
                 }
