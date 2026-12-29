@@ -221,7 +221,7 @@ class OatAirflowTracker(
             val blocked = config.requireAirflowForWallOat
             val badge = when {
                 sweepingThisZone -> "Sweeping ${activeSweepRemainingSec}s"
-                snap != null && snap.isAirflowActive -> "Purging ${snap.airflowElapsedSec}/${snap.requiredAirflowSec}s"
+                snap != null && snap.isAirflowActive -> "OAT settling ${snap.airflowElapsedSec}/${snap.requiredAirflowSec}s"
                 blocked -> "Stale · fan idle"
                 else -> "Roof OAT"
             }
@@ -270,7 +270,7 @@ class OatAirflowTracker(
                 st.rawOatF == null && st.verifiedOatF == null -> "No OAT sensor reported on this zone"
                 fresh && st.isAirflowActive() -> "Verified ${st.verifiedOatF}°F (airflow active)"
                 fresh -> "Verified ${st.verifiedOatF}°F (swept ${ageMin ?: 0}m ago)"
-                st.airflowActive -> "Purging air (${elapsedSec}s/${reqSec}s) · raw ${st.rawOatF}°F"
+                st.airflowActive -> "OAT settling (${elapsedSec}s/${reqSec}s, passive) · raw ${st.rawOatF}°F"
                 else -> "Stagnant (${st.rawOatF}°F) — fan idle; cycle zone fan to read true OAT"
             }
 
@@ -323,7 +323,11 @@ class OatAirflowTracker(
                 )
                 if (!isSubfloorFurnaceMode) return true // Heat Pump / Heat Strip / Electric Heat runs roof unit
                 val gasFan = zone.gasFanRaw
-                val hasGasRoofBlower = (gasFan and FanEncoding.SPEED_MASK) > 0 || (gasFan and FanEncoding.FAN_AUTO) != 0
+                val autoFan = if (zone.modeNum == EasyTouchMode.AUTO_FURNACE.code) zone.autoFanRaw else 0
+                val hasGasRoofBlower = (gasFan and FanEncoding.SPEED_MASK) > 0 ||
+                    (gasFan and FanEncoding.FAN_AUTO) != 0 ||
+                    (autoFan and FanEncoding.SPEED_MASK) > 0 ||
+                    (autoFan and FanEncoding.FAN_AUTO) != 0
                 if (hasGasRoofBlower) return true
             }
             // Check continuous (non-cycled, non-auto) manual fan speed while zone is in Standby
@@ -353,6 +357,8 @@ sealed class OatSweepAction {
     ) : OatSweepAction()
 
     data class AbortedByUser(val zoneId: Int) : OatSweepAction()
+
+    data class SkippedAlreadyActive(val zoneId: Int, val reason: String) : OatSweepAction()
 }
 
 /**
@@ -366,6 +372,7 @@ class OatFanSweepCoordinator(
         val zoneId: Int,
         val prevModeNum: Int,
         val prevFanOnlyRaw: Int,
+        val prevModeFanChanges: Map<String, Any>,
         val startedAtMs: Long,
         val durationSec: Int,
     )
@@ -442,10 +449,17 @@ class OatFanSweepCoordinator(
             return null
         }
 
-        // 2. Start next manually requested zone sweep (even if BT exterior exists — user asked explicitly)
+        // 2. Start next manually requested zone sweep (never interrupt an actively heating/cooling cycle!)
         while (manualQueue.isNotEmpty()) {
             val zId = manualQueue.removeFirst()
             val z = status.zones[zId] ?: continue
+            val state = z.activeState(status.systemPower)
+            if (state == HvacActiveState.HEATING || state == HvacActiveState.COOLING || state == HvacActiveState.CYCLE_DELAY) {
+                return OatSweepAction.SkippedAlreadyActive(
+                    zoneId = zId,
+                    reason = "Zone ${zId + 1} is actively ${state.label} — skipped Fan-Only sweep so cycled fan & burn aren't interrupted",
+                )
+            }
             val zCfg = zoneConfigs[zId] ?: ZoneConfig.fallbackFor(zId, modelPrefix)
             if (EasyTouchMode.FAN_ONLY.code !in zCfg.availableModes) continue
             return beginSweepLocked(z, zCfg, modelPrefix, config, now)
@@ -491,10 +505,18 @@ class OatFanSweepCoordinator(
         // Pick lowest non-zero manual speed (quietest flush)
         val lowSpeedRaw = options.firstOrNull { (it.rawValue and FanEncoding.SPEED_MASK) > 0 }?.rawValue ?: 1
 
+        val prevModeFanRaw = FanEncoding.fanStatusValueForMode(z, modelPrefix)
+        val prevModeFanChanges = if (z.modeNum != EasyTouchMode.FAN_ONLY.code && prevModeFanRaw != null) {
+            FanEncoding.buildFanChanges(z.modeNum, zCfg, modelPrefix, prevModeFanRaw)
+        } else {
+            emptyMap()
+        }
+
         active = ActiveSweep(
             zoneId = z.zoneId,
             prevModeNum = z.modeNum,
             prevFanOnlyRaw = z.fanOnlyRaw,
+            prevModeFanChanges = prevModeFanChanges,
             startedAtMs = now,
             durationSec = durSec,
         )
@@ -505,10 +527,16 @@ class OatFanSweepCoordinator(
         return OatSweepAction.StartSweep(zoneId = z.zoneId, changes = changes, durationSec = durSec)
     }
 
-    private fun restoreChangesFor(sweep: ActiveSweep): Map<String, Any> = linkedMapOf(
-        "mode" to sweep.prevModeNum,
-        "fanOnly" to FanEncoding.sanitizeForWrite(sweep.prevFanOnlyRaw),
-    )
+    private fun restoreChangesFor(sweep: ActiveSweep): Map<String, Any> = linkedMapOf<String, Any>().apply {
+        put("mode", sweep.prevModeNum)
+        if (sweep.prevModeNum == EasyTouchMode.FAN_ONLY.code) {
+            put("fanOnly", FanEncoding.sanitizeForWrite(sweep.prevFanOnlyRaw))
+        } else {
+            // Re-assert prior mode's exact fan register(s) (e.g. autoFan + gasFan for Cycled)
+            // and avoid sending fanOnly=0 alongside a non-Fan mode restore!
+            putAll(sweep.prevModeFanChanges)
+        }
+    }
 
     fun reset() = synchronized(lock) {
         active = null

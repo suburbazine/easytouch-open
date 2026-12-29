@@ -27,7 +27,10 @@ data class ProtocolLogEntry(
  * In-memory ring buffer of live BLE/Cloud/Protocol diagnostic events with automatic
  * credential redaction, powering the in-app Diagnostics Drawer and log export.
  */
-class ProtocolLogger(private val maxEntries: Int = 400) {
+class ProtocolLogger(
+    private val maxEntries: Int = 400,
+    private val onEntry: ((ProtocolLogEntry) -> Unit)? = null,
+) {
     private val lock = Any()
     private val buffer = ArrayDeque<ProtocolLogEntry>(maxEntries)
     private val _entries = MutableStateFlow<List<ProtocolLogEntry>>(emptyList())
@@ -48,6 +51,7 @@ class ProtocolLogger(private val maxEntries: Int = 400) {
             buffer.addLast(entry)
             _entries.value = buffer.toList()
         }
+        runCatching { onEntry?.invoke(entry) }
     }
 
     fun d(cat: LogCategory, msg: String) = log(cat, LogSeverity.DEBUG, msg)

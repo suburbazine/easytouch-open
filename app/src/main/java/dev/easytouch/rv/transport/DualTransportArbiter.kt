@@ -738,6 +738,10 @@ class DualTransportArbiter(
                 sweepTimerJob?.cancel()
                 sweepTimerJob = null
             }
+            is OatSweepAction.SkippedAlreadyActive -> {
+                logger.i(LogCategory.ARBITER, action.reason)
+                _mobBanner.value = action.reason
+            }
             null -> if (oatSweepCoordinator.activeZoneId != null) ensureSweepCountdownRunning()
         }
         _zoneOatSnapshots.value = oatTracker.snapshots(

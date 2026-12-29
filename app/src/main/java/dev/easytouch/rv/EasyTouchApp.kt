@@ -1,6 +1,7 @@
 package dev.easytouch.rv
 
 import android.app.Application
+import android.util.Log
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
@@ -9,6 +10,7 @@ import dev.easytouch.rv.ble.BleThermostatTransport
 import dev.easytouch.rv.cloud.CloudMqttTransport
 import dev.easytouch.rv.cloud.MicroAirAwsClient
 import dev.easytouch.rv.data.LogCategory
+import dev.easytouch.rv.data.LogSeverity
 import dev.easytouch.rv.data.ProtocolLogger
 import dev.easytouch.rv.data.SecureVault
 import dev.easytouch.rv.data.ThermostatRepository
@@ -50,7 +52,17 @@ class EasyTouchApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        logger = ProtocolLogger()
+        logger = ProtocolLogger(
+            onEntry = { entry ->
+                val line = "[${entry.category}] ${entry.message}"
+                when (entry.severity) {
+                    LogSeverity.DEBUG -> Log.d("EasyTouchOpen", line)
+                    LogSeverity.INFO -> Log.i("EasyTouchOpen", line)
+                    LogSeverity.WARN -> Log.w("EasyTouchOpen", line)
+                    LogSeverity.ERROR -> Log.e("EasyTouchOpen", line)
+                }
+            },
+        )
         vault = SecureVault(this)
         repository = ThermostatRepository(this)
         ensureMobNodeIdentity()

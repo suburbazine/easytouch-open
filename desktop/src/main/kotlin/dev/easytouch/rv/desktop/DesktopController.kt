@@ -627,6 +627,10 @@ class DesktopController(
                 is OatSweepAction.AbortedByUser -> {
                     logger.i(LogCategory.ARBITER, "OAT fan sweep on Z${action.zoneId + 1} yielded to manual change")
                 }
+                is OatSweepAction.SkippedAlreadyActive -> {
+                    logger.i(LogCategory.ARBITER, action.reason)
+                    showBanner(action.reason)
+                }
                 null -> Unit
             }
         }
