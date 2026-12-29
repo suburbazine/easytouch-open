@@ -221,8 +221,13 @@ class MobProtocolAndCoordinatorTest {
         assertTrue(fallback.any { it is MobAction.AssumePrimaryBle })
         assertEquals(MobRole.PRIMARY, challenger.snapshot().role)
 
-        // If BLE still fails to connect after dial grace (10s), safely return to Standby
+        // Still inside 18s dial grace at 10.5s
         nowMs += 10_500L
+        challenger.tick()
+        assertEquals(MobRole.PRIMARY, challenger.snapshot().role)
+
+        // If BLE still fails to connect after 18s dial grace, safely return to Standby
+        nowMs += 8_000L
         challenger.tick()
         assertEquals(MobRole.STANDBY, challenger.snapshot().role)
     }
@@ -244,5 +249,108 @@ class MobProtocolAndCoordinatorTest {
         assertTrue(actions.isEmpty())
         assertEquals(MobRole.PRIMARY, local.snapshot().role)
         assertNull(local.snapshot().incomingChallenge)
+    }
+
+    @Test
+    fun asyncYieldIgnoresStaleBleConnectedUntilDisconnectObserved() {
+        var nowMs = 5_000_000L
+        val primary = MobCoordinator(clockMs = { nowMs })
+        val cfgA = MobConfig(enabled = true, operatorName = "PhoneA", operatorId24 = 0x111111, handoffTimeoutSeconds = 15)
+
+        primary.updateContext(cfgA, rvThermostatMac, isBleConnected = true, isVirtualControlActive = false, isAppForeground = true)
+        assertEquals(MobRole.PRIMARY, primary.snapshot().role)
+
+        val yieldActions = primary.yieldNow(autoExpired = false)
+        assertTrue(yieldActions.any { it is MobAction.ReleaseThermostatBle })
+        assertEquals(MobRole.STANDBY, primary.snapshot().role)
+        assertTrue(primary.shouldDeferBleToPrimary())
+
+        // Stale updateContext(isBleConnected = true) arrives BEFORE async GATT disconnect completes:
+        // MUST NOT flip back to PRIMARY or re-broadcast PRIMARY_LEASE!
+        nowMs += 500L
+        val staleUpdate = primary.updateContext(cfgA, rvThermostatMac, isBleConnected = true, isVirtualControlActive = false, isAppForeground = true)
+        assertEquals(MobRole.STANDBY, primary.snapshot().role)
+        assertTrue(primary.shouldDeferBleToPrimary())
+        assertFalse(staleUpdate.any { it is MobAction.StartAdvertising && it.frame.type == MobFrameType.PRIMARY_LEASE })
+
+        // Async GATT disconnect completes -> clears awaitingYieldDisconnect
+        nowMs += 500L
+        primary.updateContext(cfgA, rvThermostatMac, isBleConnected = false, isVirtualControlActive = false, isAppForeground = true)
+        assertEquals(MobRole.STANDBY, primary.snapshot().role)
+        assertTrue(primary.shouldDeferBleToPrimary())
+
+        // Later explicit reconnect once disconnected is honored cleanly
+        nowMs += 1_000L
+        primary.updateContext(cfgA, rvThermostatMac, isBleConnected = true, isVirtualControlActive = false, isAppForeground = true)
+        assertEquals(MobRole.PRIMARY, primary.snapshot().role)
+    }
+
+    @Test
+    fun dualChallengersCannotLivelockAfkCountdownAndHashChangeResetsRequestingRole() {
+        var nowMs = 6_000_000L
+        val primary = MobCoordinator(clockMs = { nowMs })
+        val cfgA = MobConfig(enabled = true, operatorName = "Primary", operatorId24 = 0x101010, handoffTimeoutSeconds = 10)
+        val hash = MobCodec.thermostatHash24(rvThermostatMac)
+
+        primary.updateContext(cfgA, rvThermostatMac, isBleConnected = true, isVirtualControlActive = false, isAppForeground = false)
+
+        val reqB = MobBeaconFrame(hash, 0x202020, MobFrameType.HANDOFF_REQUEST, seq = 11, timeoutSec = 10, operatorName = "PhoneB")
+        val reqC = MobBeaconFrame(hash, 0x303030, MobFrameType.HANDOFF_REQUEST, seq = 22, timeoutSec = 10, operatorName = "PhoneC")
+
+        val firstChal = primary.onBeaconReceived(reqB, -60)
+        assertEquals(1, firstChal.filterIsInstance<MobAction.NotifyIncomingChallenge>().size)
+        assertEquals(0x202020, primary.snapshot().incomingChallenge?.challengerId24)
+
+        // 5s later, Challenger C sends overlapping HANDOFF_REQUEST -> MUST be ignored so B's countdown is NOT reset!
+        nowMs += 5_000L
+        val overlap = primary.onBeaconReceived(reqC, -58)
+        assertTrue(overlap.isEmpty())
+        assertEquals(0x202020, primary.snapshot().incomingChallenge?.challengerId24)
+        primary.tick()
+        assertEquals(5, primary.snapshot().incomingChallenge?.remainingSec)
+
+        // 5s later (10s total): AFK auto-yield fires cleanly for B (no livelock!)
+        nowMs += 5_000L
+        val autoYield = primary.tick()
+        assertTrue(autoYield.any { it is MobAction.ReleaseThermostatBle })
+        val yFrame = autoYield.filterIsInstance<MobAction.StartAdvertising>().single().frame
+        assertEquals(MobFrameType.YIELDED, yFrame.type)
+        assertEquals(11, yFrame.seq)
+
+        // Switching thermostats while REQUESTING_HANDOFF must reset role to STANDBY and stop advertising!
+        val challenger = MobCoordinator(clockMs = { nowMs })
+        val cfgB = MobConfig(enabled = true, operatorName = "PhoneB", operatorId24 = 0x202020, handoffTimeoutSeconds = 15)
+        challenger.updateContext(cfgB, rvThermostatMac, isBleConnected = false, isVirtualControlActive = false, isAppForeground = true)
+        challenger.requestPrimaryControl()
+        assertEquals(MobRole.REQUESTING_HANDOFF, challenger.snapshot().role)
+
+        val switchActions = challenger.updateContext(cfgB, neighborRvMac, isBleConnected = false, isVirtualControlActive = false, isAppForeground = true)
+        assertEquals(MobRole.STANDBY, challenger.snapshot().role)
+        assertTrue(switchActions.any { it is MobAction.StopAdvertising })
+    }
+
+    @Test
+    fun yieldedAndDenyVerifyExpectedPrimarySenderWhenKnown() {
+        var nowMs = 7_000_000L
+        val challenger = MobCoordinator(clockMs = { nowMs })
+        val cfgB = MobConfig(enabled = true, operatorName = "PhoneB", operatorId24 = 0x222222, handoffTimeoutSeconds = 15)
+        val hash = MobCodec.thermostatHash24(rvThermostatMac)
+
+        challenger.updateContext(cfgB, rvThermostatMac, isBleConnected = false, isVirtualControlActive = false, isAppForeground = true)
+        challenger.onBeaconReceived(
+            MobBeaconFrame(hash, 0x111111, MobFrameType.PRIMARY_LEASE, seq = 0, operatorName = "RealPrim"),
+            -60,
+        )
+        val req = challenger.requestPrimaryControl().filterIsInstance<MobAction.StartAdvertising>().single().frame
+
+        // Spoofed/colliding YIELDED from wrong operatorId24 with matching seq MUST be ignored!
+        val wrongSenderYield = MobBeaconFrame(hash, 0x999999, MobFrameType.YIELDED, seq = req.seq, operatorName = "Other")
+        assertTrue(challenger.onBeaconReceived(wrongSenderYield, -60).isEmpty())
+        assertEquals(MobRole.REQUESTING_HANDOFF, challenger.snapshot().role)
+
+        // Real Primary's YIELDED is accepted cleanly
+        val realYield = MobBeaconFrame(hash, 0x111111, MobFrameType.YIELDED, seq = req.seq, operatorName = "RealPrim")
+        assertTrue(challenger.onBeaconReceived(realYield, -60).any { it is MobAction.AssumePrimaryBle })
+        assertEquals(MobRole.PRIMARY, challenger.snapshot().role)
     }
 }

@@ -15,14 +15,16 @@ import dev.easytouch.rv.MainActivity
 import dev.easytouch.rv.R
 import dev.easytouch.rv.mob.MobNotificationActionReceiver
 import dev.easytouch.rv.mob.MobPendingChallenge
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Posts high-priority Android notifications when a zone slides out of control
  * (thermal runaway, excessive drift, freeze/overheat bounds, or offline BT sensor)
- * with a per-alert cooldown to prevent spam.
+ * with a thread-safe per-alert cooldown to prevent spam.
  */
 class ClimateAlertNotifier(private val context: Context) {
-    private val lastNotifiedById = mutableMapOf<String, Long>()
+    private val cooldownLock = Any()
+    private val lastNotifiedById = ConcurrentHashMap<String, Long>()
 
     init {
         createChannel()
@@ -121,25 +123,36 @@ class ClimateAlertNotifier(private val context: Context) {
         )
 
         val nm = NotificationManagerCompat.from(context)
-        for (alert in alerts) {
-            val last = lastNotifiedById[alert.id] ?: 0L
-            if (now - last < COOLDOWN_MS) continue
-            lastNotifiedById[alert.id] = now
+        synchronized(cooldownLock) {
+            if (lastNotifiedById.size > 200) {
+                lastNotifiedById.entries.removeIf { (_, ts) -> now - ts >= COOLDOWN_MS }
+            }
+            for (alert in alerts) {
+                val last = lastNotifiedById[alert.id] ?: 0L
+                if (now - last < COOLDOWN_MS) continue
 
-            val notif = NotificationCompat.Builder(context, CHANNEL_ID)
-                .setSmallIcon(R.drawable.ic_thermostat_tile)
-                .setContentTitle(alert.title)
-                .setContentText(alert.message)
-                .setStyle(NotificationCompat.BigTextStyle().bigText(alert.message))
-                .setPriority(
-                    if (alert.severity == AlertSeverity.CRITICAL) NotificationCompat.PRIORITY_HIGH
-                    else NotificationCompat.PRIORITY_DEFAULT,
-                )
-                .setAutoCancel(true)
-                .setContentIntent(pi)
-                .build()
+                val notif = NotificationCompat.Builder(context, CHANNEL_ID)
+                    .setSmallIcon(R.drawable.ic_thermostat_tile)
+                    .setContentTitle(alert.title)
+                    .setContentText(alert.message)
+                    .setStyle(NotificationCompat.BigTextStyle().bigText(alert.message))
+                    .setPriority(
+                        if (alert.severity == AlertSeverity.CRITICAL) NotificationCompat.PRIORITY_HIGH
+                        else NotificationCompat.PRIORITY_DEFAULT,
+                    )
+                    .setAutoCancel(true)
+                    .setContentIntent(pi)
+                    .build()
 
-            runCatching { nm.notify(alert.id.hashCode(), notif) }
+                val posted = runCatching {
+                    nm.notify(alert.id.hashCode(), notif)
+                    true
+                }.getOrDefault(false)
+                // Only record cooldown timestamp after NotificationManager.notify() actually succeeds
+                if (posted) {
+                    lastNotifiedById[alert.id] = now
+                }
+            }
         }
     }
 

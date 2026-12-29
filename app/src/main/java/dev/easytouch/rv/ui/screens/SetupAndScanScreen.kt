@@ -59,7 +59,7 @@ fun SetupAndScanScreen(
     var pendingBleDevice by remember { mutableStateOf<DiscoveredEasyTouch?>(null) }
     var blePasscodeDraft by remember { mutableStateOf("") }
 
-    var cloudEmail by remember { mutableStateOf(state.cloudSignedInEmail.orEmpty()) }
+    var cloudEmail by remember(state.cloudSignedInEmail) { mutableStateOf(state.cloudSignedInEmail.orEmpty()) }
     var cloudPassword by remember { mutableStateOf("") }
 
     DisposableEffect(Unit) {
@@ -325,7 +325,10 @@ fun SetupAndScanScreen(
 
     pendingBleDevice?.let { dev ->
         AlertDialog(
-            onDismissRequest = { pendingBleDevice = null },
+            onDismissRequest = {
+                blePasscodeDraft = ""
+                pendingBleDevice = null
+            },
             title = { Text("Connect to ${dev.name}") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -344,13 +347,18 @@ fun SetupAndScanScreen(
             },
             confirmButton = {
                 TextButton(onClick = {
-                    viewModel.addOrSelectBleThermostat(dev, blePasscodeDraft)
+                    val code = blePasscodeDraft
+                    blePasscodeDraft = ""
                     pendingBleDevice = null
+                    viewModel.addOrSelectBleThermostat(dev, code)
                     onDeviceSelected()
                 }) { Text("Connect") }
             },
             dismissButton = {
-                TextButton(onClick = { pendingBleDevice = null }) { Text("Cancel") }
+                TextButton(onClick = {
+                    blePasscodeDraft = ""
+                    pendingBleDevice = null
+                }) { Text("Cancel") }
             },
         )
     }

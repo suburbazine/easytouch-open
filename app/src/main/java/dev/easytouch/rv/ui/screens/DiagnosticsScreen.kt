@@ -38,6 +38,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -49,11 +50,15 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.easytouch.rv.ble.BleConnectionState
 import dev.easytouch.rv.data.LogSeverity
 import dev.easytouch.rv.protocol.EasyTouchConstants
 import dev.easytouch.rv.protocol.ExtraData
 import dev.easytouch.rv.protocol.ZoneConfig
+import dev.easytouch.rv.transport.ActiveRoute
 import dev.easytouch.rv.transport.ZoneCycleTelemetry
 import dev.easytouch.rv.ui.ThermostatUiState
 import dev.easytouch.rv.ui.ThermostatViewModel
@@ -77,13 +82,38 @@ fun DiagnosticsScreen(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val useC = state.preferences.useCelsius
     var section by rememberSaveable { mutableStateOf(DiagSection.ROOF_UNITS) }
+    var isResumed by remember {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
 
-    // Auto-poll ExtraData every 6s while Diagnostics is visible (mirrors official app info screen)
-    DisposableEffect(Unit) {
-        viewModel.setDiagnosticsPollingActive(true)
-        onDispose { viewModel.setDiagnosticsPollingActive(false) }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> isResumed = true
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> isResumed = false
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        isResumed = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            isResumed = false
+        }
+    }
+
+    val shouldPollRoofUnits = isResumed &&
+        section == DiagSection.ROOF_UNITS &&
+        state.transport.activeRoute != ActiveRoute.NONE
+
+    DisposableEffect(shouldPollRoofUnits) {
+        viewModel.setDiagnosticsPollingActive(shouldPollRoofUnits)
+        onDispose {
+            if (shouldPollRoofUnits) viewModel.setDiagnosticsPollingActive(false)
+        }
     }
 
     Column(

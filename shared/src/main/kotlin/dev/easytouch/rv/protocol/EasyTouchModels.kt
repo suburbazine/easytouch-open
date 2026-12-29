@@ -34,6 +34,7 @@ data class ZoneStatus(
     val activityRaw: Int,
 ) {
     val mode: EasyTouchMode? get() = EasyTouchMode.fromCode(modeNum)
+    val hasValidInsideTemp: Boolean get() = EasyTouchConstants.isValidTempF(insideTempF)
     val faultMessage: String get() = FaultCode.describe(faultCode)
     val isElectricHeatLockout: Boolean get() = (activityRaw and EasyTouchConstants.ACT_EH_LOCKOUT) != 0
     val isElectricHeatOverride: Boolean get() = (activityRaw and EasyTouchConstants.ACT_EH_OVERRIDE) != 0

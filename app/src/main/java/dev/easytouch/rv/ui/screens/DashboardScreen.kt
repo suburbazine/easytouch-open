@@ -73,7 +73,7 @@ fun DashboardScreen(
         return
     }
 
-    var passcodeDraft by remember { mutableStateOf("") }
+    var passcodeDraft by remember(activeDevice.id) { mutableStateOf("") }
 
     Column(
         modifier = modifier

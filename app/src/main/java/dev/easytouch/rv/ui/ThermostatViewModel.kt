@@ -25,6 +25,7 @@ import dev.easytouch.rv.protocol.ScheduleDay
 import dev.easytouch.rv.protocol.ScheduleEvent
 import dev.easytouch.rv.protocol.ThermostatStatus
 import dev.easytouch.rv.protocol.ZoneConfig
+import dev.easytouch.rv.protocol.ZoneStatus
 import dev.easytouch.rv.sensors.AssignedBtSensor
 import dev.easytouch.rv.sensors.BtSensorReading
 import dev.easytouch.rv.sensors.ClimateAlert
@@ -35,18 +36,27 @@ import dev.easytouch.rv.sensors.SensorRole
 import dev.easytouch.rv.sensors.VirtualZoneSnapshot
 import dev.easytouch.rv.sensors.ZoneOatSnapshot
 import dev.easytouch.rv.sensors.ZoneVirtualControlConfig
+import dev.easytouch.rv.transport.ActiveRoute
 import dev.easytouch.rv.transport.AutoHeatDecision
 import dev.easytouch.rv.transport.TransportSnapshot
 import dev.easytouch.rv.transport.ZoneCycleTelemetry
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 data class ThermostatUiState(
     val savedThermostats: List<SavedThermostat> = emptyList(),
@@ -81,7 +91,6 @@ data class ThermostatUiState(
     val scheduleBusy: Boolean = false,
     val scannedWifiSsids: List<String> = emptyList(),
     val wifiScanBusy: Boolean = false,
-    val snackbarMessage: String? = null,
     val hasBlePermissions: Boolean = false,
     val isBluetoothEnabled: Boolean = false,
 ) {
@@ -123,12 +132,26 @@ class ThermostatViewModel(application: Application) : AndroidViewModel(applicati
     private val _scheduleBusy = MutableStateFlow(false)
     private val _wifiSsids = MutableStateFlow<List<String>>(emptyList())
     private val _wifiBusy = MutableStateFlow(false)
-    private val _snackbar = MutableStateFlow<String?>(null)
+    private val _snackbarEvents = Channel<String>(Channel.BUFFERED)
+    val snackbarEvents: Flow<String> = _snackbarEvents.receiveAsFlow()
     private val _permRefreshTick = MutableStateFlow(0)
+
+    @Volatile
+    private var lastBlePermissionsGranted: Boolean = scanner.hasBlePermissions()
 
     private var scanJob: Job? = null
     private var diagnosticsPollJob: Job? = null
-    private val preferredHeatModeByZone = mutableMapOf<Int, Int>()
+    private var scheduleJob: Job? = null
+    private var wifiJob: Job? = null
+    private var cloudAuthJob: Job? = null
+    private val scheduleOpSeq = AtomicLong(0L)
+    private val wifiOpSeq = AtomicLong(0L)
+    private val cloudOpSeq = AtomicLong(0L)
+    private val preferredHeatModeByZone = ConcurrentHashMap<Int, Int>()
+
+    private fun postSnackbar(message: String) {
+        _snackbarEvents.trySend(message)
+    }
 
     private data class CoreBundle(
         val saved: List<SavedThermostat>,
@@ -155,7 +178,6 @@ class ThermostatViewModel(application: Application) : AndroidViewModel(applicati
         val scheduleBusy: Boolean,
         val ssids: List<String>,
         val wifiBusy: Boolean,
-        val snackbar: String?,
         val permTick: Int,
     )
 
@@ -183,8 +205,8 @@ class ThermostatViewModel(application: Application) : AndroidViewModel(applicati
         combine(_cloudBusy, _cloudMessage, _cloudEmail, logger.entries) { cb, cm, ce, logs ->
             arrayOf<Any?>(cb, cm, ce, logs)
         },
-        combine(_scheduleDay, _scheduleBusy, _wifiSsids, _wifiBusy, _snackbar) { sd, sb, ss, wb, sn ->
-            arrayOf<Any?>(sd, sb, ss, wb, sn)
+        combine(_scheduleDay, _scheduleBusy, _wifiSsids, _wifiBusy) { sd, sb, ss, wb ->
+            arrayOf<Any?>(sd, sb, ss, wb)
         },
         _permRefreshTick,
     ) { a, b, tick ->
@@ -198,7 +220,6 @@ class ThermostatViewModel(application: Application) : AndroidViewModel(applicati
             scheduleBusy = b[1] as Boolean,
             ssids = b[2] as List<String>,
             wifiBusy = b[3] as Boolean,
-            snackbar = b[4] as String?,
             permTick = tick,
         )
     }
@@ -287,21 +308,48 @@ class ThermostatViewModel(application: Application) : AndroidViewModel(applicati
             scheduleBusy = tools.scheduleBusy,
             scannedWifiSsids = tools.ssids,
             wifiScanBusy = tools.wifiBusy,
-            snackbarMessage = tools.snackbar,
             hasBlePermissions = scanner.hasBlePermissions(),
             isBluetoothEnabled = scanner.isBluetoothEnabled(),
         )
     }.stateIn(
         scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5_000),
-        initialValue = ThermostatUiState(
-            savedThermostats = repo.thermostats.value,
-            activeThermostat = repo.activeThermostat(),
-            preferences = repo.preferences.value,
-            status = repo.activeThermostat()?.lastStatus,
-            hasBlePermissions = scanner.hasBlePermissions(),
-            isBluetoothEnabled = scanner.isBluetoothEnabled(),
-        ),
+        started = SharingStarted.Eagerly,
+        initialValue = run {
+            val initialActive = repo.activeThermostat()
+            val initialPrefs = repo.preferences.value
+            val initialStatus = arbiter.liveStatus.value ?: initialActive?.lastStatus
+            val initialSelectedZone = initialStatus?.zones?.let { zones ->
+                if (_selectedZoneId.value in zones) _selectedZoneId.value else zones.keys.minOrNull() ?: 0
+            } ?: _selectedZoneId.value
+            ThermostatUiState(
+                savedThermostats = repo.thermostats.value,
+                activeThermostat = initialActive,
+                preferences = initialPrefs,
+                status = initialStatus,
+                selectedZoneId = initialSelectedZone,
+                zoneConfigs = arbiter.zoneConfigs.value,
+                transport = arbiter.transportSnapshot.value,
+                isSyncingCommand = arbiter.coalescer.isSyncing.value,
+                extraData = arbiter.extraData.value,
+                extraDataByZone = arbiter.extraDataByZone.value,
+                cycleTelemetry = arbiter.cycleTracker.telemetry.value,
+                autoHeatDecisions = arbiter.autoHeatDecisions.value,
+                btSensorReadings = envScanner.readings.value,
+                isSensorScannerActive = envScanner.isListening.value,
+                virtualZoneSnapshots = arbiter.virtualSnapshots.value,
+                activeAlerts = arbiter.activeAlerts.value,
+                zoneOatSnapshots = arbiter.zoneOatSnapshots.value,
+                resolvedOutdoorByZone = arbiter.resolvedOutdoorByZone.value,
+                mobSnapshot = arbiter.mobSnapshot.value,
+                hasBleAdvertisePermission = scanner.hasAdvertisePermission(),
+                mobAdvertiserSupported = app.mobAdvertiser.isSupported(),
+                hasNotificationPermission = alertNotifier.hasNotificationPermission(),
+                cloudSignedInEmail = _cloudEmail.value,
+                logs = logger.entries.value,
+                hasBlePermissions = scanner.hasBlePermissions(),
+                isBluetoothEnabled = scanner.isBluetoothEnabled(),
+            )
+        },
     )
 
     init {
@@ -311,8 +359,17 @@ class ThermostatViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch {
             arbiter.mobBanner.collect { msg ->
                 if (msg != null) {
-                    _snackbar.value = msg
+                    postSnackbar(msg)
                     arbiter.consumeMobBanner()
+                }
+            }
+        }
+        viewModelScope.launch {
+            arbiter.liveStatus.collect { status ->
+                status?.zones?.forEach { (zId, z) ->
+                    z.mode?.correspondingHeatMode()?.let { heatMode ->
+                        preferredHeatModeByZone.putIfAbsent(zId, heatMode.code)
+                    }
                 }
             }
         }
@@ -333,16 +390,43 @@ class ThermostatViewModel(application: Application) : AndroidViewModel(applicati
     fun requiredBlePermissions(): Array<String> = scanner.requiredPermissions()
 
     fun onPermissionsUpdated() {
-        _permRefreshTick.value++
+        val hadBle = lastBlePermissionsGranted
+        val nowBle = scanner.hasBlePermissions()
+        lastBlePermissionsGranted = nowBle
+        _permRefreshTick.update { it + 1 }
         app.mobAdvertiser.retryPendingIfPermitted()
         arbiter.refreshMobContext()
-        if (scanner.hasBlePermissions() && repo.activeThermostat() != null && !arbiter.isBleConnectedPrimary()) {
+        if (!hadBle && nowBle &&
+            repo.activeThermostat() != null &&
+            !arbiter.hasActiveConnection() &&
+            !arbiter.isSupervisorRunning()
+        ) {
             arbiter.startForActiveThermostat()
         }
     }
 
-    fun consumeSnackbar() {
-        _snackbar.value = null
+    fun onAppResumed() {
+        val hadBle = lastBlePermissionsGranted
+        val nowBle = scanner.hasBlePermissions()
+        lastBlePermissionsGranted = nowBle
+        _permRefreshTick.update { it + 1 }
+        app.mobAdvertiser.retryPendingIfPermitted()
+        arbiter.refreshMobContext()
+        if (!hadBle && nowBle &&
+            repo.activeThermostat() != null &&
+            !arbiter.hasActiveConnection() &&
+            !arbiter.isSupervisorRunning()
+        ) {
+            arbiter.startForActiveThermostat()
+        }
+    }
+
+    fun onBluetoothStateChanged() {
+        _permRefreshTick.update { it + 1 }
+        arbiter.onBluetoothStateChanged()
+        if (!scanner.isBluetoothEnabled()) {
+            stopBleScan()
+        }
     }
 
     fun updateOatAirflowConfig(transform: (OatAirflowConfig) -> OatAirflowConfig) {
@@ -352,20 +436,77 @@ class ThermostatViewModel(application: Application) : AndroidViewModel(applicati
 
     fun triggerOatFanSweep(zoneId: Int) {
         arbiter.requestOatFanSweep(zoneId)
-        _snackbar.value = "Sweeping Zone ${zoneId + 1} fan to flush OAT sensor…"
+        postSnackbar("Sweeping Zone ${zoneId + 1} fan to flush OAT sensor…")
     }
 
     fun triggerOatFanSweepAll() {
         arbiter.requestOatFanSweepAll()
-        _snackbar.value = "Queued sequential fan sweep across measured zones…"
+        postSnackbar("Queued sequential fan sweep across measured zones…")
     }
 
     fun cancelOatFanSweep() {
         arbiter.cancelOatFanSweep()
-        _snackbar.value = "OAT fan sweep canceled; restored prior mode."
+        postSnackbar("OAT fan sweep canceled; restored prior mode.")
     }
 
     // ── Thermostat Controls ─────────────────────────────────────────────────
+
+    private fun currentLiveZoneAndStatus(): Triple<SavedThermostat?, ThermostatStatus, ZoneStatus>? {
+        val active = repo.activeThermostat()
+        val status = arbiter.liveStatus.value ?: active?.lastStatus ?: return null
+        val sel = _selectedZoneId.value
+        val zone = status.zones[sel] ?: status.zones.values.firstOrNull() ?: return null
+        return Triple(active, status, zone)
+    }
+
+    private fun effectiveConfigFor(zoneId: Int, status: ThermostatStatus?, active: SavedThermostat?): ZoneConfig {
+        val prefix = status?.modelPrefix?.ifBlank { active?.modelPrefix.orEmpty() }.orEmpty()
+        return arbiter.zoneConfigs.value[zoneId]?.takeIf { it.isValid }
+            ?: active?.cachedConfigs?.get(zoneId)?.takeIf { it.isValid }
+            ?: ZoneConfig.fallbackFor(zoneId, prefix)
+    }
+
+    private fun clampAutoSetpoints(
+        curHeat: Int,
+        curCool: Int,
+        heatDelta: Int,
+        coolDelta: Int,
+        cfg: ZoneConfig,
+        deadband: Int,
+    ): Pair<Int, Int> {
+        val effDeadband = deadband.coerceAtMost((cfg.maxCoolF - cfg.minHeatF).coerceAtLeast(0))
+        var nextHeat = (curHeat + heatDelta).coerceIn(cfg.minHeatF, cfg.maxHeatF)
+        var nextCool = (curCool + coolDelta).coerceIn(cfg.minCoolF, cfg.maxCoolF)
+        if (nextCool - nextHeat < effDeadband) {
+            if (heatDelta != 0) {
+                nextCool = (nextHeat + effDeadband).coerceIn(cfg.minCoolF, cfg.maxCoolF)
+                nextHeat = (nextCool - effDeadband).coerceIn(cfg.minHeatF, cfg.maxHeatF)
+            } else {
+                nextHeat = (nextCool - effDeadband).coerceIn(cfg.minHeatF, cfg.maxHeatF)
+                nextCool = (nextHeat + effDeadband).coerceIn(cfg.minCoolF, cfg.maxCoolF)
+            }
+        }
+        return nextHeat to nextCool
+    }
+
+    private fun resetPerDeviceUiState() {
+        scheduleOpSeq.incrementAndGet()
+        scheduleJob?.cancel()
+        scheduleJob = null
+        _scheduleBusy.value = false
+        _scheduleDay.value = null
+
+        wifiOpSeq.incrementAndGet()
+        wifiJob?.cancel()
+        wifiJob = null
+        _wifiBusy.value = false
+        _wifiSsids.value = emptyList()
+
+        preferredHeatModeByZone.clear()
+        val nextZone = repo.activeThermostat()?.lastStatus?.sortedZoneIds?.firstOrNull() ?: 0
+        _selectedZoneId.value = nextZone
+        repo.updatePreferences { it.copy(activeZoneId = nextZone) }
+    }
 
     fun selectZone(zoneId: Int) {
         _selectedZoneId.value = zoneId
@@ -383,90 +524,108 @@ class ThermostatViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun adjustSingleSetpoint(deltaF: Int) {
-        val st = uiState.value
-        val zone = st.activeZoneStatus ?: return
-        val cfg = st.effectiveZoneConfig
-        val active = st.activeThermostat
+        val (active, status, zone) = currentLiveZoneAndStatus() ?: return
+        val cfg = effectiveConfigFor(zone.zoneId, status, active)
         val category = zone.mode?.category ?: return
 
-        // When Virtual BT Sensor control is active for this zone, adjust the virtual target directly!
-        val vCfg = active?.virtualControlFor(zone.zoneId)
-        if (active != null && vCfg != null && vCfg.enabled) {
+        // When Virtual BT Sensor control is active for this zone, adjust the virtual target atomically!
+        if (active != null && active.virtualControlFor(zone.zoneId).enabled) {
             val minF = if (category == ModeCategory.HEAT) cfg.minHeatF else cfg.minCoolF
             val maxF = if (category == ModeCategory.HEAT) cfg.maxHeatF else cfg.maxCoolF
-            val next = (vCfg.targetTempF + deltaF).coerceIn(minF, maxF)
-            updateZoneVirtualControl(zone.zoneId) { it.copy(targetTempF = next) }
+            updateZoneVirtualControl(zone.zoneId) { cur ->
+                cur.copy(targetTempF = (cur.targetTempF + deltaF).coerceIn(minF, maxF))
+            }
             return
         }
 
         when (category) {
             ModeCategory.COOL -> {
                 val next = (zone.coolSp + deltaF).coerceIn(cfg.minCoolF, cfg.maxCoolF)
-                arbiter.enqueueChange(zone.zoneId, mapOf("cool_sp" to next))
+                if (next != zone.coolSp) arbiter.enqueueChange(zone.zoneId, mapOf("cool_sp" to next))
             }
             ModeCategory.HEAT -> {
                 val next = (zone.heatSp + deltaF).coerceIn(cfg.minHeatF, cfg.maxHeatF)
-                arbiter.enqueueChange(zone.zoneId, mapOf("heat_sp" to next))
+                if (next != zone.heatSp) arbiter.enqueueChange(zone.zoneId, mapOf("heat_sp" to next))
             }
             ModeCategory.DRY -> {
                 val next = (zone.drySp + deltaF).coerceIn(cfg.minCoolF, cfg.maxCoolF)
-                arbiter.enqueueChange(zone.zoneId, mapOf("dry_sp" to next))
+                if (next != zone.drySp) arbiter.enqueueChange(zone.zoneId, mapOf("dry_sp" to next))
             }
             else -> Unit
         }
     }
 
     fun adjustAutoCoolSetpoint(deltaF: Int) {
-        val st = uiState.value
-        val zone = st.activeZoneStatus ?: return
-        val cfg = st.effectiveZoneConfig
-        val active = st.activeThermostat
-        val deadband = st.preferences.autoModeDeadbandF.coerceIn(EasyTouchConstants.AUTO_DEADBAND_F, 10)
-        val vCfg = active?.virtualControlFor(zone.zoneId)
-        if (active != null && vCfg != null && vCfg.enabled) {
-            val nextCool = (vCfg.targetAutoCoolF + deltaF).coerceIn(cfg.minCoolF, cfg.maxCoolF)
-            val nextHeat = if (vCfg.targetAutoHeatF > nextCool - deadband) {
-                (nextCool - deadband).coerceAtLeast(cfg.minHeatF)
-            } else vCfg.targetAutoHeatF
-            updateZoneVirtualControl(zone.zoneId) { it.copy(targetAutoCoolF = nextCool, targetAutoHeatF = nextHeat) }
+        val (active, status, zone) = currentLiveZoneAndStatus() ?: return
+        val cfg = effectiveConfigFor(zone.zoneId, status, active)
+        val deadband = repo.preferences.value.autoModeDeadbandF.coerceIn(EasyTouchConstants.AUTO_DEADBAND_F, 10)
+        if (active != null && active.virtualControlFor(zone.zoneId).enabled) {
+            updateZoneVirtualControl(zone.zoneId) { cur ->
+                val (nextHeat, nextCool) = clampAutoSetpoints(
+                    curHeat = cur.targetAutoHeatF,
+                    curCool = cur.targetAutoCoolF,
+                    heatDelta = 0,
+                    coolDelta = deltaF,
+                    cfg = cfg,
+                    deadband = deadband,
+                )
+                cur.copy(targetAutoCoolF = nextCool, targetAutoHeatF = nextHeat)
+            }
             return
         }
-        val nextCool = (zone.autoCoolSp + deltaF).coerceIn(cfg.minCoolF, cfg.maxCoolF)
+        val (nextHeat, nextCool) = clampAutoSetpoints(
+            curHeat = zone.autoHeatSp,
+            curCool = zone.autoCoolSp,
+            heatDelta = 0,
+            coolDelta = deltaF,
+            cfg = cfg,
+            deadband = deadband,
+        )
+        if (nextCool == zone.autoCoolSp && nextHeat == zone.autoHeatSp) return
         val changes = linkedMapOf<String, Any>("autoCool_sp" to nextCool)
-        if (zone.autoHeatSp > nextCool - deadband) {
-            changes["autoHeat_sp"] = (nextCool - deadband).coerceAtLeast(cfg.minHeatF)
+        if (nextHeat != zone.autoHeatSp) {
+            changes["autoHeat_sp"] = nextHeat
         }
         arbiter.enqueueChange(zone.zoneId, changes)
     }
 
     fun adjustAutoHeatSetpoint(deltaF: Int) {
-        val st = uiState.value
-        val zone = st.activeZoneStatus ?: return
-        val cfg = st.effectiveZoneConfig
-        val active = st.activeThermostat
-        val deadband = st.preferences.autoModeDeadbandF.coerceIn(EasyTouchConstants.AUTO_DEADBAND_F, 10)
-        val vCfg = active?.virtualControlFor(zone.zoneId)
-        if (active != null && vCfg != null && vCfg.enabled) {
-            val nextHeat = (vCfg.targetAutoHeatF + deltaF).coerceIn(cfg.minHeatF, cfg.maxHeatF)
-            val nextCool = if (vCfg.targetAutoCoolF < nextHeat + deadband) {
-                (nextHeat + deadband).coerceAtMost(cfg.maxCoolF)
-            } else vCfg.targetAutoCoolF
-            updateZoneVirtualControl(zone.zoneId) { it.copy(targetAutoHeatF = nextHeat, targetAutoCoolF = nextCool) }
+        val (active, status, zone) = currentLiveZoneAndStatus() ?: return
+        val cfg = effectiveConfigFor(zone.zoneId, status, active)
+        val deadband = repo.preferences.value.autoModeDeadbandF.coerceIn(EasyTouchConstants.AUTO_DEADBAND_F, 10)
+        if (active != null && active.virtualControlFor(zone.zoneId).enabled) {
+            updateZoneVirtualControl(zone.zoneId) { cur ->
+                val (nextHeat, nextCool) = clampAutoSetpoints(
+                    curHeat = cur.targetAutoHeatF,
+                    curCool = cur.targetAutoCoolF,
+                    heatDelta = deltaF,
+                    coolDelta = 0,
+                    cfg = cfg,
+                    deadband = deadband,
+                )
+                cur.copy(targetAutoHeatF = nextHeat, targetAutoCoolF = nextCool)
+            }
             return
         }
-        val nextHeat = (zone.autoHeatSp + deltaF).coerceIn(cfg.minHeatF, cfg.maxHeatF)
+        val (nextHeat, nextCool) = clampAutoSetpoints(
+            curHeat = zone.autoHeatSp,
+            curCool = zone.autoCoolSp,
+            heatDelta = deltaF,
+            coolDelta = 0,
+            cfg = cfg,
+            deadband = deadband,
+        )
+        if (nextHeat == zone.autoHeatSp && nextCool == zone.autoCoolSp) return
         val changes = linkedMapOf<String, Any>("autoHeat_sp" to nextHeat)
-        if (zone.autoCoolSp < nextHeat + deadband) {
-            changes["autoCool_sp"] = (nextHeat + deadband).coerceAtMost(cfg.maxCoolF)
+        if (nextCool != zone.autoCoolSp) {
+            changes["autoCool_sp"] = nextCool
         }
         arbiter.enqueueChange(zone.zoneId, changes)
     }
 
     fun selectModeCategory(category: ModeCategory) {
-        val st = uiState.value
-        val zone = st.activeZoneStatus ?: return
-        val cfg = st.effectiveZoneConfig
-        val status = st.status
+        val (active, status, zone) = currentLiveZoneAndStatus() ?: return
+        val cfg = effectiveConfigFor(zone.zoneId, status, active)
 
         if (category == ModeCategory.OFF) {
             // Zone Off only — never send system-wide power:0 here!
@@ -501,21 +660,19 @@ class ThermostatViewModel(application: Application) : AndroidViewModel(applicati
 
         val changes = linkedMapOf<String, Any>("mode" to targetModeCode)
         // Only send global power:1 if system power is currently OFF
-        if (status?.systemPower == false) {
+        if (status.systemPower == false) {
             changes["power"] = 1
         }
         arbiter.enqueueChange(zone.zoneId, changes, immediate = true)
     }
 
     fun selectHeatSource(heatMode: EasyTouchMode) {
-        val st = uiState.value
-        val zone = st.activeZoneStatus ?: return
-        val cfg = st.effectiveZoneConfig
+        val (active, status, zone) = currentLiveZoneAndStatus() ?: return
+        val cfg = effectiveConfigFor(zone.zoneId, status, active)
         preferredHeatModeByZone[zone.zoneId] = heatMode.code
-        val active = repo.activeThermostat()
         if (active != null && active.autoHeatCutoffFor(zone.zoneId).enabled) {
             updateZoneAutoHeatCutoff(zone.zoneId) { it.copy(enabled = false) }
-            _snackbar.value = "Manual heat source picked — auto outdoor cutoff paused for ${active.zoneLabel(zone.zoneId)}"
+            postSnackbar("Manual heat source picked — auto outdoor cutoff paused for ${active.zoneLabel(zone.zoneId)}")
         }
 
         val targetCode = if (zone.mode?.isAuto == true) {
@@ -525,7 +682,7 @@ class ThermostatViewModel(application: Application) : AndroidViewModel(applicati
             heatMode.code
         }
         val changes = linkedMapOf<String, Any>("mode" to targetCode)
-        if (st.status?.systemPower == false) changes["power"] = 1
+        if (status.systemPower == false) changes["power"] = 1
         arbiter.enqueueChange(zone.zoneId, changes, immediate = true)
     }
 
@@ -565,11 +722,13 @@ class ThermostatViewModel(application: Application) : AndroidViewModel(applicati
     fun refreshRoofUnitConfigs() {
         viewModelScope.launch {
             val fetched = arbiter.refreshAllRoofConfigs()
-            _snackbar.value = if (fetched.isNotEmpty()) {
-                "Loaded roof unit configuration for ${fetched.size} active zone(s)"
-            } else {
-                "No roof unit config reply (check connection)"
-            }
+            postSnackbar(
+                if (fetched.isNotEmpty()) {
+                    "Loaded roof unit configuration for ${fetched.size} active zone(s)"
+                } else {
+                    "No roof unit config reply (check connection)"
+                },
+            )
         }
     }
 
@@ -578,27 +737,39 @@ class ThermostatViewModel(application: Application) : AndroidViewModel(applicati
         diagnosticsPollJob = null
         if (!active) return
         diagnosticsPollJob = viewModelScope.launch {
+            var zoneCursor = 0
             while (isActive) {
-                val zIds = uiState.value.status?.sortedZoneIds ?: listOf(uiState.value.selectedZoneId)
-                for (z in zIds) {
-                    arbiter.fetchExtraData(z)
+                val route = arbiter.transportSnapshot.value.activeRoute
+                val activeDevId = repo.activeThermostat()?.id
+                if (route != ActiveRoute.NONE && activeDevId != null && !arbiter.coalescer.isSyncing.value) {
+                    val zIds = arbiter.liveStatus.value?.sortedZoneIds
+                        ?.takeIf { it.isNotEmpty() }
+                        ?: listOf(_selectedZoneId.value)
+                    val z = zIds[zoneCursor % zIds.size]
+                    zoneCursor = (zoneCursor + 1) % zIds.size
+                    if (repo.activeThermostat()?.id == activeDevId &&
+                        arbiter.transportSnapshot.value.activeRoute != ActiveRoute.NONE
+                    ) {
+                        arbiter.fetchExtraData(z)
+                    }
                 }
-                delay(6_000L)
+                delay(10_000L)
             }
         }
     }
 
     fun resetCycleTelemetry() {
         arbiter.cycleTracker.reset()
-        _snackbar.value = "Cycle & hysteresis telemetry reset"
+        postSnackbar("Cycle & hysteresis telemetry reset")
     }
 
     // ── Passive BT Environment Sensors, Virtual Control & Drift Alerts ──────
 
     fun setSensorDiscoveryActive(active: Boolean) {
+        val prefs = repo.preferences.value
         if (active) {
             envScanner.startListening(highDuty = true)
-        } else if (repo.preferences.value.assignedSensors.isNotEmpty()) {
+        } else if (prefs.assignedSensors.isNotEmpty() || prefs.mobConfig.enabled) {
             envScanner.startListening(highDuty = false)
         } else {
             envScanner.stopListening()
@@ -613,7 +784,7 @@ class ThermostatViewModel(application: Application) : AndroidViewModel(applicati
         }
         envScanner.startListening(highDuty = false)
         arbiter.reevaluateVirtualZonesNow()
-        _snackbar.value = "Assigned ${sensor.customName} (${sensor.role.label})"
+        postSnackbar("Assigned ${sensor.customName} (${sensor.role.label})")
     }
 
     fun removeAssignedSensor(mac: String) {
@@ -625,31 +796,52 @@ class ThermostatViewModel(application: Application) : AndroidViewModel(applicati
 
     fun updateZoneVirtualControl(zoneId: Int, transform: (ZoneVirtualControlConfig) -> ZoneVirtualControlConfig) {
         val active = repo.activeThermostat() ?: return
-        val zone = uiState.value.status?.zones?.get(zoneId)
-        val wasEnabled = active.virtualControlFor(zoneId).enabled
-        val next = transform(active.virtualControlFor(zoneId))
-        val initialized = if (!wasEnabled && next.enabled && zone != null) {
-            // Seed virtual targets from current wall setpoints so enabling never jumps unexpectedly!
-            next.copy(
-                targetTempF = zone.activeSingleSetpoint() ?: next.targetTempF,
-                targetAutoHeatF = zone.autoHeatSp,
-                targetAutoCoolF = zone.autoCoolSp,
-            )
-        } else next
+        val status = arbiter.liveStatus.value ?: active.lastStatus
+        val zone = status?.zones?.get(zoneId)
+        var wasEnabled = false
+        var finalConfig: ZoneVirtualControlConfig? = null
 
         repo.updateThermostat(active.id) { dev ->
+            val existing = dev.virtualControlFor(zoneId)
+            wasEnabled = existing.enabled
+            val next = transform(existing)
+            val initialized = if (!wasEnabled && next.enabled && zone != null) {
+                // Seed virtual targets from current wall setpoints so enabling never jumps unexpectedly!
+                next.copy(
+                    targetTempF = zone.activeSingleSetpoint() ?: next.targetTempF,
+                    targetAutoHeatF = zone.autoHeatSp,
+                    targetAutoCoolF = zone.autoCoolSp,
+                )
+            } else {
+                next
+            }
+            finalConfig = initialized
             val map = dev.zoneVirtualControl.toMutableMap()
             map[zoneId] = initialized
             dev.copy(zoneVirtualControl = map)
         }
+
+        val updated = finalConfig ?: return
         // When disabling virtual control, cleanly restore user's true target back to the wall thermostat!
-        if (wasEnabled && !initialized.enabled && zone != null) {
+        if (wasEnabled && !updated.enabled && zone != null) {
             arbiter.virtualZoneController.reset(zoneId)
+            val cfg = effectiveConfigFor(zoneId, status, active)
+            val deadband = repo.preferences.value.autoModeDeadbandF.coerceIn(EasyTouchConstants.AUTO_DEADBAND_F, 10)
             val restoreKey = when (zone.mode?.category) {
-                ModeCategory.COOL -> mapOf("cool_sp" to initialized.targetTempF)
-                ModeCategory.HEAT -> mapOf("heat_sp" to initialized.targetTempF)
-                ModeCategory.DRY -> mapOf("dry_sp" to initialized.targetTempF)
-                ModeCategory.AUTO -> mapOf("autoHeat_sp" to initialized.targetAutoHeatF, "autoCool_sp" to initialized.targetAutoCoolF)
+                ModeCategory.COOL -> mapOf("cool_sp" to updated.targetTempF.coerceIn(cfg.minCoolF, cfg.maxCoolF))
+                ModeCategory.HEAT -> mapOf("heat_sp" to updated.targetTempF.coerceIn(cfg.minHeatF, cfg.maxHeatF))
+                ModeCategory.DRY -> mapOf("dry_sp" to updated.targetTempF.coerceIn(cfg.minCoolF, cfg.maxCoolF))
+                ModeCategory.AUTO -> {
+                    val (h, c) = clampAutoSetpoints(
+                        curHeat = updated.targetAutoHeatF,
+                        curCool = updated.targetAutoCoolF,
+                        heatDelta = 0,
+                        coolDelta = 0,
+                        cfg = cfg,
+                        deadband = deadband,
+                    )
+                    mapOf("autoHeat_sp" to h, "autoCool_sp" to c)
+                }
                 else -> emptyMap()
             }
             if (restoreKey.isNotEmpty()) arbiter.enqueueChange(zoneId, restoreKey, immediate = true)
@@ -668,10 +860,9 @@ class ThermostatViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun selectFanOption(option: FanEncoding.FanOption) {
-        val st = uiState.value
-        val zone = st.activeZoneStatus ?: return
-        val cfg = st.effectiveZoneConfig
-        val prefix = st.status?.modelPrefix?.ifBlank { st.activeThermostat?.modelPrefix.orEmpty() }.orEmpty()
+        val (active, status, zone) = currentLiveZoneAndStatus() ?: return
+        val cfg = effectiveConfigFor(zone.zoneId, status, active)
+        val prefix = status.modelPrefix.ifBlank { active?.modelPrefix.orEmpty() }
         val changes = FanEncoding.buildFanChanges(zone.modeNum, cfg, prefix, option.rawValue)
         if (changes.isNotEmpty()) {
             arbiter.enqueueChange(zone.zoneId, changes, immediate = true)
@@ -689,7 +880,7 @@ class ThermostatViewModel(application: Application) : AndroidViewModel(applicati
     fun setScheduleEnabled(enabled: Boolean) {
         arbiter.enqueueChange(
             0,
-            mapOf("Schedule" to if (enabled) 1 else 0, "clockFlags" to if (enabled) 2 else 0),
+            mapOf("Schedule" to if (enabled) 1 else 0),
             immediate = true,
         )
     }
@@ -702,7 +893,7 @@ class ThermostatViewModel(application: Application) : AndroidViewModel(applicati
             mapOf("push" to if (push) 1 else 0, "alertUL" to ul, "alertLL" to ll),
             immediate = true,
         )
-        _snackbar.value = "Alert limits updated ($ll°F – $ul°F)"
+        postSnackbar("Alert limits updated ($ll°F – $ul°F)")
     }
 
     // ── Connection, BLE Scanning & Cloud Setup ──────────────────────────────
@@ -717,7 +908,7 @@ class ThermostatViewModel(application: Application) : AndroidViewModel(applicati
 
     fun startBleScan() {
         if (!scanner.hasBlePermissions()) {
-            _snackbar.value = "Grant Nearby Devices permission to scan for EasyTouch thermostats"
+            postSnackbar("Grant Nearby Devices permission to scan for EasyTouch thermostats")
             return
         }
         scanJob?.cancel()
@@ -742,6 +933,7 @@ class ThermostatViewModel(application: Application) : AndroidViewModel(applicati
 
     fun addOrSelectBleThermostat(device: DiscoveredEasyTouch, passcode: String) {
         stopBleScan()
+        val prevActiveId = repo.activeThermostat()?.id
         if (passcode.isNotEmpty()) {
             vault.setBlePasscode(device.mac, passcode)
         }
@@ -754,26 +946,34 @@ class ThermostatViewModel(application: Application) : AndroidViewModel(applicati
             modelPrefix = device.modelPrefix,
         )
         repo.upsertThermostat(saved, makeActive = true)
+        if (repo.activeThermostat()?.id != prevActiveId) {
+            resetPerDeviceUiState()
+        }
         arbiter.startForActiveThermostat()
-        _snackbar.value = "Selected ${device.name}"
+        postSnackbar("Selected ${device.name}")
     }
 
     fun updateActiveBlePasscode(passcode: String) {
         val active = repo.activeThermostat() ?: return
         val mac = active.bleMac ?: active.id
         vault.setBlePasscode(mac, passcode)
-        _snackbar.value = "Passcode saved — reconnecting…"
+        postSnackbar("Passcode saved — reconnecting…")
         arbiter.startForActiveThermostat()
     }
 
     fun selectSavedThermostat(id: String) {
         repo.updatePreferences { it.copy(activeThermostatId = id) }
+        resetPerDeviceUiState()
         arbiter.startForActiveThermostat()
     }
 
     fun removeSavedThermostat(id: String) {
+        val prevActiveId = repo.activeThermostat()?.id
         repo.removeThermostat(id)
-        arbiter.startForActiveThermostat()
+        if (prevActiveId == id || repo.activeThermostat()?.id != prevActiveId) {
+            resetPerDeviceUiState()
+            arbiter.startForActiveThermostat()
+        }
     }
 
     fun signInMicroAirCloud(email: String, password: String) {
@@ -781,10 +981,14 @@ class ThermostatViewModel(application: Application) : AndroidViewModel(applicati
             _cloudMessage.value = "Enter both email and password."
             return
         }
-        viewModelScope.launch {
-            _cloudBusy.value = true
-            _cloudMessage.value = "Signing in via Cognito SRP & provisioning reusable IoT cert…"
+        val prev = cloudAuthJob
+        val opId = cloudOpSeq.incrementAndGet()
+        _cloudBusy.value = true
+        _cloudMessage.value = "Signing in via Cognito SRP & provisioning reusable IoT cert…"
+        cloudAuthJob = viewModelScope.launch {
             try {
+                prev?.cancelAndJoin()
+                if (cloudOpSeq.get() != opId) return@launch
                 val existing = vault.getCloudCredentials()
                 val reuseCert = existing?.canonicalEmail.equals(email.trim(), ignoreCase = true)
                 val result = app.awsClient.signInAndProvision(
@@ -794,6 +998,7 @@ class ThermostatViewModel(application: Application) : AndroidViewModel(applicati
                     existingKeyPem = if (reuseCert) existing?.keyPem.orEmpty() else "",
                     existingCertId = if (reuseCert) existing?.certId.orEmpty() else "",
                 )
+                if (cloudOpSeq.get() != opId || !isActive) return@launch
                 vault.setCloudCredentials(result.credentialsRecord)
                 _cloudEmail.value = result.credentialsRecord.canonicalEmail
 
@@ -811,24 +1016,44 @@ class ThermostatViewModel(application: Application) : AndroidViewModel(applicati
                     )
                 }
                 _cloudMessage.value = "Connected! Synced ${result.devices.size} thermostat(s) with persistent mTLS cert."
-                _snackbar.value = "Micro-Air Cloud linked (${result.devices.size} device(s))"
+                postSnackbar("Micro-Air Cloud linked (${result.devices.size} device(s))")
                 arbiter.startForActiveThermostat()
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (t: Throwable) {
                 logger.e(LogCategory.CLOUD, "Cloud sign-in failed: ${t.message}")
-                _cloudMessage.value = "Sign-in failed: ${t.message}"
+                if (cloudOpSeq.get() == opId) {
+                    _cloudMessage.value = "Sign-in failed: ${t.message}"
+                }
             } finally {
-                _cloudBusy.value = false
+                if (cloudOpSeq.get() == opId) _cloudBusy.value = false
             }
         }
     }
 
     fun signOutCloud() {
-        viewModelScope.launch {
-            app.cloudTransport.disconnect()
-            vault.setCloudCredentials(null)
-            _cloudEmail.value = null
-            _cloudMessage.value = "Signed out of Micro-Air Cloud."
-            arbiter.startForActiveThermostat()
+        val prev = cloudAuthJob
+        val opId = cloudOpSeq.incrementAndGet()
+        _cloudBusy.value = true
+        cloudAuthJob = viewModelScope.launch {
+            try {
+                prev?.cancelAndJoin()
+                if (cloudOpSeq.get() != opId) return@launch
+                app.cloudTransport.disconnect()
+                vault.setCloudCredentials(null)
+                _cloudEmail.value = null
+                _cloudMessage.value = "Signed out of Micro-Air Cloud."
+                arbiter.startForActiveThermostat()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                logger.e(LogCategory.CLOUD, "Cloud sign-out failed: ${t.message}")
+                if (cloudOpSeq.get() == opId) {
+                    _cloudMessage.value = "Sign-out failed: ${t.message}"
+                }
+            } finally {
+                if (cloudOpSeq.get() == opId) _cloudBusy.value = false
+            }
         }
     }
 
@@ -851,45 +1076,95 @@ class ThermostatViewModel(application: Application) : AndroidViewModel(applicati
 
     fun fetchExtraData() {
         viewModelScope.launch {
-            val z = uiState.value.activeZoneStatus?.zoneId ?: 0
+            val z = currentLiveZoneAndStatus()?.third?.zoneId ?: _selectedZoneId.value
             val data = arbiter.fetchExtraData(z)
-            if (data == null) _snackbar.value = "No ExtraData returned (check connection)"
+            if (data == null) postSnackbar("No ExtraData returned (check connection)")
         }
     }
 
     fun syncClockNow() {
         viewModelScope.launch {
             val ok = arbiter.syncClockAndLocation()
-            _snackbar.value = if (ok) "Thermostat clock & timezone synced" else "Clock sync failed"
+            postSnackbar(if (ok) "Thermostat clock & timezone synced" else "Clock sync failed")
         }
     }
 
     fun loadSchedule(dayIndex: Int) {
-        viewModelScope.launch {
-            _scheduleBusy.value = true
-            _scheduleDay.value = arbiter.fetchScheduleDay(dayIndex)
-            _scheduleBusy.value = false
+        val prev = scheduleJob
+        val activeId = repo.activeThermostat()?.id
+        val opId = scheduleOpSeq.incrementAndGet()
+        _scheduleBusy.value = true
+        scheduleJob = viewModelScope.launch {
+            try {
+                prev?.cancelAndJoin()
+                if (scheduleOpSeq.get() != opId) return@launch
+                val fetched = arbiter.fetchScheduleDay(dayIndex)
+                if (scheduleOpSeq.get() == opId && repo.activeThermostat()?.id == activeId) {
+                    _scheduleDay.value = fetched
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                logger.e(LogCategory.APP, "Load schedule failed: ${t.message}")
+                if (scheduleOpSeq.get() == opId) {
+                    postSnackbar("Failed to load schedule")
+                }
+            } finally {
+                if (scheduleOpSeq.get() == opId) _scheduleBusy.value = false
+            }
         }
     }
 
     fun saveSchedule(dayIndex: Int, events: List<ScheduleEvent>) {
-        viewModelScope.launch {
-            _scheduleBusy.value = true
-            val ok = arbiter.saveScheduleDay(dayIndex, events)
-            _scheduleBusy.value = false
-            _snackbar.value = if (ok) "Schedule saved to thermostat" else "Failed to save schedule"
-            if (ok) _scheduleDay.value = ScheduleDay(dayIndex, events)
+        if (_scheduleBusy.value || scheduleJob?.isActive == true) return
+        val activeId = repo.activeThermostat()?.id
+        val opId = scheduleOpSeq.incrementAndGet()
+        _scheduleBusy.value = true
+        scheduleJob = viewModelScope.launch {
+            try {
+                val ok = arbiter.saveScheduleDay(dayIndex, events)
+                if (scheduleOpSeq.get() == opId && repo.activeThermostat()?.id == activeId) {
+                    postSnackbar(if (ok) "Schedule saved to thermostat" else "Failed to save schedule")
+                    if (ok) _scheduleDay.value = ScheduleDay(dayIndex, events)
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                logger.e(LogCategory.APP, "Save schedule failed: ${t.message}")
+                if (scheduleOpSeq.get() == opId) {
+                    postSnackbar("Failed to save schedule")
+                }
+            } finally {
+                if (scheduleOpSeq.get() == opId) _scheduleBusy.value = false
+            }
         }
     }
 
     fun scanThermostatWifi() {
-        viewModelScope.launch {
-            _wifiBusy.value = true
-            val list = arbiter.scanWifiSsids()
-            _wifiSsids.value = list
-            _wifiBusy.value = false
-            if (list.isEmpty()) {
-                _snackbar.value = "No 2.4GHz networks found (requires active BLE connection)"
+        val prev = wifiJob
+        val activeId = repo.activeThermostat()?.id
+        val opId = wifiOpSeq.incrementAndGet()
+        _wifiBusy.value = true
+        wifiJob = viewModelScope.launch {
+            try {
+                prev?.cancelAndJoin()
+                if (wifiOpSeq.get() != opId) return@launch
+                val list = arbiter.scanWifiSsids()
+                if (wifiOpSeq.get() == opId && repo.activeThermostat()?.id == activeId) {
+                    _wifiSsids.value = list
+                    if (list.isEmpty()) {
+                        postSnackbar("No 2.4GHz networks found (requires active BLE connection)")
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                logger.e(LogCategory.APP, "Wi-Fi scan failed: ${t.message}")
+                if (wifiOpSeq.get() == opId) {
+                    postSnackbar("Wi-Fi scan failed")
+                }
+            } finally {
+                if (wifiOpSeq.get() == opId) _wifiBusy.value = false
             }
         }
     }
@@ -897,21 +1172,21 @@ class ThermostatViewModel(application: Application) : AndroidViewModel(applicati
     fun provisionThermostatWifi(ssid: String, password: String) {
         viewModelScope.launch {
             val ok = arbiter.provisionWifi(ssid, password)
-            _snackbar.value = if (ok) "Sent Wi-Fi credentials for '$ssid'" else "Wi-Fi provisioning failed"
+            postSnackbar(if (ok) "Sent Wi-Fi credentials for '$ssid'" else "Wi-Fi provisioning failed")
         }
     }
 
     fun rebootThermostat() {
         viewModelScope.launch {
             val ok = arbiter.sendReboot()
-            _snackbar.value = if (ok) "Thermostat reboot command sent" else "Reboot failed"
+            postSnackbar(if (ok) "Thermostat reboot command sent" else "Reboot failed")
         }
     }
 
     fun calibrateThermostat() {
         viewModelScope.launch {
             val ok = arbiter.sendCalibrate()
-            _snackbar.value = if (ok) "Touchscreen calibration triggered on wall unit" else "Calibration command failed"
+            postSnackbar(if (ok) "Touchscreen calibration triggered on wall unit" else "Calibration command failed")
         }
     }
 
@@ -923,5 +1198,8 @@ class ThermostatViewModel(application: Application) : AndroidViewModel(applicati
         super.onCleared()
         stopBleScan()
         diagnosticsPollJob?.cancel()
+        scheduleJob?.cancel()
+        wifiJob?.cancel()
+        cloudAuthJob?.cancel()
     }
 }

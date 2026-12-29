@@ -290,6 +290,7 @@ private fun ControlScreen(controller: DesktopController, onOpenDevices: () -> Un
     val thermostats by controller.thermostats.collectAsState()
     val prefs by controller.preferences.collectAsState()
     val status by controller.liveStatus.collectAsState()
+    val zoneConfigs by controller.zoneConfigs.collectAsState()
     val snapshots by controller.virtualSnapshots.collectAsState()
     val alerts by controller.activeAlerts.collectAsState()
 
@@ -311,7 +312,7 @@ private fun ControlScreen(controller: DesktopController, onOpenDevices: () -> Un
     val zoneIds = status?.sortedZoneIds?.ifEmpty { listOf(0) } ?: listOf(0)
     val activeZoneId = if (prefs.activeZoneId in zoneIds) prefs.activeZoneId else zoneIds.first()
     val zone = status?.zones?.get(activeZoneId)
-    val zCfg = controller.configFor(activeZoneId)
+    val zCfg = zoneConfigs[activeZoneId] ?: controller.configFor(activeZoneId)
     val fuelProfile = activeDev.furnaceProfileFor(activeZoneId)
     val snap = snapshots[activeZoneId]
     val vCfg = activeDev.virtualControlFor(activeZoneId)
@@ -451,15 +452,21 @@ private fun ControlScreen(controller: DesktopController, onOpenDevices: () -> Un
                     val modeCat = zone?.mode?.category ?: ModeCategory.OFF
                     when (modeCat) {
                         ModeCategory.COOL, ModeCategory.HEAT, ModeCategory.DRY -> {
-                            val sp = when (modeCat) {
+                            val wallSp = when (modeCat) {
                                 ModeCategory.COOL -> zone?.coolSp
                                 ModeCategory.HEAT -> zone?.heatSp
                                 ModeCategory.DRY -> zone?.drySp
                                 else -> null
                             }
+                            val displaySp = if (vCfg.enabled) vCfg.targetTempF else wallSp
+                            val spLabel = if (vCfg.enabled) {
+                                "Virtual Target (Wall SP ${EasyTouchConstants.formatTemperature(wallSp, prefs.useCelsius)})"
+                            } else {
+                                "Target Setpoint"
+                            }
                             SetpointRow(
-                                label = if (vCfg.enabled) "Wall Setpoint (Virtual Target ${vCfg.targetTempF}°F)" else "Target Setpoint",
-                                valueText = EasyTouchConstants.formatTemperature(sp, prefs.useCelsius),
+                                label = spLabel,
+                                valueText = EasyTouchConstants.formatTemperature(displaySp, prefs.useCelsius),
                                 accent = if (modeCat == ModeCategory.HEAT) HeatAmber else CoolCyan,
                                 onMinus = {
                                     when (modeCat) {
@@ -480,16 +487,28 @@ private fun ControlScreen(controller: DesktopController, onOpenDevices: () -> Un
                             )
                         }
                         ModeCategory.AUTO -> {
+                            val heatDisplay = if (vCfg.enabled) vCfg.targetAutoHeatF else zone?.autoHeatSp
+                            val coolDisplay = if (vCfg.enabled) vCfg.targetAutoCoolF else zone?.autoCoolSp
+                            val heatLabel = if (vCfg.enabled) {
+                                "Virtual Auto Heat (Wall ${EasyTouchConstants.formatTemperature(zone?.autoHeatSp, prefs.useCelsius)})"
+                            } else {
+                                "Auto Heat Setpoint"
+                            }
+                            val coolLabel = if (vCfg.enabled) {
+                                "Virtual Auto Cool (Wall ${EasyTouchConstants.formatTemperature(zone?.autoCoolSp, prefs.useCelsius)})"
+                            } else {
+                                "Auto Cool Setpoint"
+                            }
                             SetpointRow(
-                                label = "Auto Heat Setpoint",
-                                valueText = EasyTouchConstants.formatTemperature(zone?.autoHeatSp, prefs.useCelsius),
+                                label = heatLabel,
+                                valueText = EasyTouchConstants.formatTemperature(heatDisplay, prefs.useCelsius),
                                 accent = HeatAmber,
                                 onMinus = { controller.adjustAutoSp(activeZoneId, heatDelta = -1) },
                                 onPlus = { controller.adjustAutoSp(activeZoneId, heatDelta = +1) },
                             )
                             SetpointRow(
-                                label = "Auto Cool Setpoint",
-                                valueText = EasyTouchConstants.formatTemperature(zone?.autoCoolSp, prefs.useCelsius),
+                                label = coolLabel,
+                                valueText = EasyTouchConstants.formatTemperature(coolDisplay, prefs.useCelsius),
                                 accent = CoolCyan,
                                 onMinus = { controller.adjustAutoSp(activeZoneId, coolDelta = -1) },
                                 onPlus = { controller.adjustAutoSp(activeZoneId, coolDelta = +1) },
@@ -830,6 +849,15 @@ private fun SensorsScreen(controller: DesktopController) {
         if (activeDev != null) {
             val vCfg = activeDev.virtualControlFor(activeZoneId)
             val snap = snapshots[activeZoneId]
+            var targetDraft by remember(activeDev.id, activeZoneId, vCfg.targetTempF) {
+                mutableStateOf(vCfg.targetTempF.toFloat())
+            }
+            var mildGapDraft by remember(activeDev.id, activeZoneId, vCfg.mildGapF) {
+                mutableStateOf(vCfg.mildGapF.toFloat())
+            }
+            var maxOffsetDraft by remember(activeDev.id, activeZoneId, vCfg.maxWallOffsetF) {
+                mutableStateOf(vCfg.maxWallOffsetF.toFloat())
+            }
             Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
                 Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
@@ -839,54 +867,75 @@ private fun SensorsScreen(controller: DesktopController) {
                         }
                         Switch(
                             checked = vCfg.enabled,
-                            onCheckedChange = { controller.updateVirtualControl(activeZoneId, vCfg.copy(enabled = it)) },
+                            onCheckedChange = { enabled ->
+                                controller.updateVirtualControl(activeZoneId) { it.copy(enabled = enabled) }
+                            },
                         )
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(24.dp), verticalAlignment = Alignment.CenterVertically) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text("Effective Temp (Heat-Index)")
                             Spacer(Modifier.width(8.dp))
-                            Switch(checked = vCfg.useEffectiveTemp, onCheckedChange = {
-                                controller.updateVirtualControl(activeZoneId, vCfg.copy(useEffectiveTemp = it))
+                            Switch(checked = vCfg.useEffectiveTemp, onCheckedChange = { enabled ->
+                                controller.updateVirtualControl(activeZoneId) { it.copy(useEffectiveTemp = enabled) }
                             })
                         }
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text("Exterior Dynamic Hysteresis")
                             Spacer(Modifier.width(8.dp))
-                            Switch(checked = vCfg.exteriorHysteresisEnabled, onCheckedChange = {
-                                controller.updateVirtualControl(activeZoneId, vCfg.copy(exteriorHysteresisEnabled = it))
+                            Switch(checked = vCfg.exteriorHysteresisEnabled, onCheckedChange = { enabled ->
+                                controller.updateVirtualControl(activeZoneId) { it.copy(exteriorHysteresisEnabled = enabled) }
                             })
                         }
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text("Dynamic Cooling Fan")
                             Spacer(Modifier.width(8.dp))
-                            Switch(checked = vCfg.dynamicCoolingFan, onCheckedChange = {
-                                controller.updateVirtualControl(activeZoneId, vCfg.copy(dynamicCoolingFan = it))
+                            Switch(checked = vCfg.dynamicCoolingFan, onCheckedChange = { enabled ->
+                                controller.updateVirtualControl(activeZoneId) { it.copy(dynamicCoolingFan = enabled) }
                             })
                         }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(20.dp)) {
                         Column(Modifier.weight(1f)) {
-                            Text("Virtual Target: ${vCfg.targetTempF}°F", style = MaterialTheme.typography.labelLarge)
+                            Text("Virtual Target: ${targetDraft.roundToInt()}°F", style = MaterialTheme.typography.labelLarge)
                             Slider(
-                                value = vCfg.targetTempF.toFloat(),
-                                onValueChange = { controller.updateVirtualControl(activeZoneId, vCfg.copy(targetTempF = it.roundToInt())) },
+                                value = targetDraft,
+                                onValueChange = { targetDraft = it },
+                                onValueChangeFinished = {
+                                    val next = targetDraft.roundToInt()
+                                    if (next != vCfg.targetTempF) {
+                                        controller.updateVirtualControl(activeZoneId) { it.copy(targetTempF = next) }
+                                    }
+                                },
                                 valueRange = 55f..85f,
                             )
                         }
                         Column(Modifier.weight(1f)) {
-                            Text("Mild Gap: ${String.format("%.1f°F", vCfg.mildGapF)}  /  Extreme Gap: ${String.format("%.1f°F", vCfg.extremeGapF)}", style = MaterialTheme.typography.labelLarge)
+                            val previewMild = (mildGapDraft * 2f).roundToInt() / 2.0
+                            Text("Mild Gap: ${String.format("%.1f°F", previewMild)}  /  Extreme Gap: ${String.format("%.1f°F", vCfg.extremeGapF)}", style = MaterialTheme.typography.labelLarge)
                             Slider(
-                                value = vCfg.mildGapF.toFloat(),
-                                onValueChange = { controller.updateVirtualControl(activeZoneId, vCfg.copy(mildGapF = (it * 2).roundToInt() / 2.0)) },
+                                value = mildGapDraft,
+                                onValueChange = { mildGapDraft = it },
+                                onValueChangeFinished = {
+                                    val next = (mildGapDraft * 2f).roundToInt() / 2.0
+                                    if (next != vCfg.mildGapF) {
+                                        controller.updateVirtualControl(activeZoneId) { it.copy(mildGapF = next) }
+                                    }
+                                },
                                 valueRange = 1.0f..5.0f,
                             )
                         }
                         Column(Modifier.weight(1f)) {
-                            Text("Wall Safety Clamp: ±${vCfg.maxWallOffsetF}°F", style = MaterialTheme.typography.labelLarge)
+                            Text("Wall Safety Clamp: ±${maxOffsetDraft.roundToInt()}°F", style = MaterialTheme.typography.labelLarge)
                             Slider(
-                                value = vCfg.maxWallOffsetF.toFloat(),
-                                onValueChange = { controller.updateVirtualControl(activeZoneId, vCfg.copy(maxWallOffsetF = it.roundToInt())) },
+                                value = maxOffsetDraft,
+                                onValueChange = { maxOffsetDraft = it },
+                                onValueChangeFinished = {
+                                    val next = maxOffsetDraft.roundToInt()
+                                    if (next != vCfg.maxWallOffsetF) {
+                                        controller.updateVirtualControl(activeZoneId) { it.copy(maxWallOffsetF = next) }
+                                    }
+                                },
                                 valueRange = 2f..10f,
                             )
                         }
@@ -976,11 +1025,12 @@ private fun DevicesScreen(controller: DesktopController) {
     val cloudState by controller.cloudState.collectAsState()
     val cloudBusy by controller.cloudSignInBusy.collectAsState()
     val cloudError by controller.cloudError.collectAsState()
+    val signedInEmail by controller.cloudSignedInEmail.collectAsState()
     val bleAvail by controller.bleAvailability.collectAsState()
     val discoveredBle by controller.discoveredBle.collectAsState()
     val scanningBle by controller.isScanningBle.collectAsState()
 
-    var email by remember { mutableStateOf(controller.cloudAccountEmail().orEmpty()) }
+    var email by remember(signedInEmail) { mutableStateOf(signedInEmail.orEmpty()) }
     var password by remember { mutableStateOf("") }
     var passcodeDialogMac by remember { mutableStateOf<String?>(null) }
     var passcodeDraft by remember { mutableStateOf("") }
@@ -1056,7 +1106,6 @@ private fun DevicesScreen(controller: DesktopController) {
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    val signedInEmail = controller.cloudAccountEmail()
                     if (signedInEmail != null) {
                         val stateStr = when (cloudState) {
                             CloudConnectionState.Connected -> "Connected"
@@ -1139,7 +1188,10 @@ private fun DevicesScreen(controller: DesktopController) {
 
     passcodeDialogMac?.let { mac ->
         AlertDialog(
-            onDismissRequest = { passcodeDialogMac = null },
+            onDismissRequest = {
+                passcodeDialogMac = null
+                passcodeDraft = ""
+            },
             title = { Text("BLE Passcode for $mac") },
             text = {
                 OutlinedTextField(
@@ -1154,15 +1206,24 @@ private fun DevicesScreen(controller: DesktopController) {
                 Button(onClick = {
                     controller.saveBlePasscode(mac, passcodeDraft)
                     passcodeDialogMac = null
+                    passcodeDraft = ""
                 }) { Text("Save & Reconnect") }
             },
-            dismissButton = { TextButton(onClick = { passcodeDialogMac = null }) { Text("Cancel") } },
+            dismissButton = {
+                TextButton(onClick = {
+                    passcodeDialogMac = null
+                    passcodeDraft = ""
+                }) { Text("Cancel") }
+            },
         )
     }
 
     addBleDialogTarget?.let { target ->
         AlertDialog(
-            onDismissRequest = { addBleDialogTarget = null },
+            onDismissRequest = {
+                addBleDialogTarget = null
+                passcodeDraft = ""
+            },
             title = { Text("Connect ${target.name}") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1180,9 +1241,15 @@ private fun DevicesScreen(controller: DesktopController) {
                 Button(onClick = {
                     controller.addBleThermostat(target, passcodeDraft)
                     addBleDialogTarget = null
+                    passcodeDraft = ""
                 }) { Text("Add & Connect") }
             },
-            dismissButton = { TextButton(onClick = { addBleDialogTarget = null }) { Text("Cancel") } },
+            dismissButton = {
+                TextButton(onClick = {
+                    addBleDialogTarget = null
+                    passcodeDraft = ""
+                }) { Text("Cancel") }
+            },
         )
     }
 }
@@ -1193,6 +1260,7 @@ private fun DevicesScreen(controller: DesktopController) {
 private fun DiagnosticsScreen(controller: DesktopController) {
     val thermostats by controller.thermostats.collectAsState()
     val prefs by controller.preferences.collectAsState()
+    val zoneConfigs by controller.zoneConfigs.collectAsState()
     val extraByZone by controller.extraDataByZone.collectAsState()
     val cycleMap by controller.cycleTelemetry.collectAsState()
     val oatByZone by controller.zoneOatSnapshots.collectAsState()
@@ -1201,7 +1269,7 @@ private fun DiagnosticsScreen(controller: DesktopController) {
 
     val activeDev = thermostats.firstOrNull { it.id == prefs.activeThermostatId } ?: thermostats.firstOrNull()
     val zoneId = prefs.activeZoneId
-    val cfg = controller.configFor(zoneId)
+    val cfg = zoneConfigs[zoneId] ?: controller.configFor(zoneId)
     val extra = extraByZone[zoneId]
     val cyc = cycleMap[zoneId]
     val oatSnap = oatByZone[zoneId]
@@ -1322,7 +1390,8 @@ private fun ToolsScreen(controller: DesktopController) {
 
     val activeDev = thermostats.firstOrNull { it.id == prefs.activeThermostatId } ?: thermostats.firstOrNull()
     val zoneId = prefs.activeZoneId
-    var renameDraft by remember(activeDev?.id, zoneId) { mutableStateOf(activeDev?.zoneLabel(zoneId).orEmpty()) }
+    val currentZoneLabel = activeDev?.zoneLabel(zoneId).orEmpty()
+    var renameDraft by remember(activeDev?.id, zoneId, currentZoneLabel) { mutableStateOf(currentZoneLabel) }
 
     Column(
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
@@ -1358,6 +1427,15 @@ private fun ToolsScreen(controller: DesktopController) {
             // Auto Heat-Pump <-> Furnace Cutoff
             val cutoff = activeDev.autoHeatCutoffFor(zoneId)
             val dec = decisions[zoneId]
+            var cutoffTempDraft by remember(activeDev.id, zoneId, cutoff.cutoffTempF) {
+                mutableStateOf(cutoff.cutoffTempF.toFloat())
+            }
+            var hystDraft by remember(activeDev.id, zoneId, cutoff.hysteresisF) {
+                mutableStateOf(cutoff.hysteresisF.toFloat())
+            }
+            var dwellDraft by remember(activeDev.id, zoneId, cutoff.minDwellMinutes) {
+                mutableStateOf(cutoff.minDwellMinutes.toFloat())
+            }
             Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
                 Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
@@ -1365,28 +1443,52 @@ private fun ToolsScreen(controller: DesktopController) {
                             Text("Auto Heat-Pump ↔ ${fuel.fullLabel} Changeover (${activeDev.zoneLabel(zoneId)})", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                             Text(dec?.reason ?: "Automatically switches to ${fuel.fullLabel} below outdoor cutoff with hysteresis & dwell lock.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
-                        Switch(checked = cutoff.enabled, onCheckedChange = {
-                            controller.updateAutoHeatCutoff(zoneId, cutoff.copy(enabled = it))
+                        Switch(checked = cutoff.enabled, onCheckedChange = { enabled ->
+                            controller.updateAutoHeatCutoff(zoneId) { it.copy(enabled = enabled) }
                         })
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(20.dp)) {
                         Column(Modifier.weight(1f)) {
-                            Text("Cutoff Temp: ${cutoff.cutoffTempF}°F")
-                            Slider(value = cutoff.cutoffTempF.toFloat(), onValueChange = {
-                                controller.updateAutoHeatCutoff(zoneId, cutoff.copy(cutoffTempF = it.roundToInt()))
-                            }, valueRange = 20f..55f)
+                            Text("Cutoff Temp: ${cutoffTempDraft.roundToInt()}°F")
+                            Slider(
+                                value = cutoffTempDraft,
+                                onValueChange = { cutoffTempDraft = it },
+                                onValueChangeFinished = {
+                                    val next = cutoffTempDraft.roundToInt()
+                                    if (next != cutoff.cutoffTempF) {
+                                        controller.updateAutoHeatCutoff(zoneId) { it.copy(cutoffTempF = next) }
+                                    }
+                                },
+                                valueRange = 20f..55f,
+                            )
                         }
                         Column(Modifier.weight(1f)) {
-                            Text("Return Hysteresis: +${cutoff.hysteresisF}°F")
-                            Slider(value = cutoff.hysteresisF.toFloat(), onValueChange = {
-                                controller.updateAutoHeatCutoff(zoneId, cutoff.copy(hysteresisF = it.roundToInt()))
-                            }, valueRange = 1f..8f)
+                            Text("Return Hysteresis: +${hystDraft.roundToInt()}°F")
+                            Slider(
+                                value = hystDraft,
+                                onValueChange = { hystDraft = it },
+                                onValueChangeFinished = {
+                                    val next = hystDraft.roundToInt()
+                                    if (next != cutoff.hysteresisF) {
+                                        controller.updateAutoHeatCutoff(zoneId) { it.copy(hysteresisF = next) }
+                                    }
+                                },
+                                valueRange = 1f..8f,
+                            )
                         }
                         Column(Modifier.weight(1f)) {
-                            Text("Min Dwell: ${cutoff.minDwellMinutes} min")
-                            Slider(value = cutoff.minDwellMinutes.toFloat(), onValueChange = {
-                                controller.updateAutoHeatCutoff(zoneId, cutoff.copy(minDwellMinutes = it.roundToInt()))
-                            }, valueRange = 5f..60f)
+                            Text("Min Dwell: ${dwellDraft.roundToInt()} min")
+                            Slider(
+                                value = dwellDraft,
+                                onValueChange = { dwellDraft = it },
+                                onValueChangeFinished = {
+                                    val next = dwellDraft.roundToInt()
+                                    if (next != cutoff.minDwellMinutes) {
+                                        controller.updateAutoHeatCutoff(zoneId) { it.copy(minDwellMinutes = next) }
+                                    }
+                                },
+                                valueRange = 5f..60f,
+                            )
                         }
                     }
                 }
@@ -1395,6 +1497,15 @@ private fun ToolsScreen(controller: DesktopController) {
 
         // Wall / Roof OAT Sensor Airflow Guard & Fan Sweep
         val oatCfg = prefs.oatAirflowConfig
+        var minAirflowDraft by remember(oatCfg.minAirflowSeconds) {
+            mutableStateOf(oatCfg.minAirflowSeconds.toFloat())
+        }
+        var ttlDraft by remember(oatCfg.freshnessTtlMinutes) {
+            mutableStateOf(oatCfg.freshnessTtlMinutes.toFloat())
+        }
+        var sweepIntervalDraft by remember(oatCfg.autoSweepIntervalMinutes) {
+            mutableStateOf(oatCfg.autoSweepIntervalMinutes.toFloat())
+        }
         Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
             Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("Wall / Roof OAT Sensor Airflow Guard", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
@@ -1421,22 +1532,49 @@ private fun ToolsScreen(controller: DesktopController) {
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(20.dp)) {
                     Column(Modifier.weight(1f)) {
-                        Text("Airflow Qualify: ${oatCfg.minAirflowSeconds}s")
-                        Slider(value = oatCfg.minAirflowSeconds.toFloat(), onValueChange = { v ->
-                            controller.updateOatAirflowConfig { it.copy(minAirflowSeconds = (v / 15f).roundToInt() * 15) }
-                        }, valueRange = 15f..120f)
+                        val previewSec = ((minAirflowDraft / 15f).roundToInt() * 15).coerceIn(15, 120)
+                        Text("Airflow Qualify: ${previewSec}s")
+                        Slider(
+                            value = minAirflowDraft,
+                            onValueChange = { minAirflowDraft = it },
+                            onValueChangeFinished = {
+                                val next = ((minAirflowDraft / 15f).roundToInt() * 15).coerceIn(15, 120)
+                                if (next != oatCfg.minAirflowSeconds) {
+                                    controller.updateOatAirflowConfig { it.copy(minAirflowSeconds = next) }
+                                }
+                            },
+                            valueRange = 15f..120f,
+                        )
                     }
                     Column(Modifier.weight(1f)) {
-                        Text("Freshness TTL: ${oatCfg.freshnessTtlMinutes} min")
-                        Slider(value = oatCfg.freshnessTtlMinutes.toFloat(), onValueChange = { v ->
-                            controller.updateOatAirflowConfig { it.copy(freshnessTtlMinutes = (v / 5f).roundToInt() * 5) }
-                        }, valueRange = 5f..60f)
+                        val previewTtl = ((ttlDraft / 5f).roundToInt() * 5).coerceIn(5, 60)
+                        Text("Freshness TTL: $previewTtl min")
+                        Slider(
+                            value = ttlDraft,
+                            onValueChange = { ttlDraft = it },
+                            onValueChangeFinished = {
+                                val next = ((ttlDraft / 5f).roundToInt() * 5).coerceIn(5, 60)
+                                if (next != oatCfg.freshnessTtlMinutes) {
+                                    controller.updateOatAirflowConfig { it.copy(freshnessTtlMinutes = next) }
+                                }
+                            },
+                            valueRange = 5f..60f,
+                        )
                     }
                     Column(Modifier.weight(1f)) {
-                        Text("Auto Sweep Interval: ${oatCfg.autoSweepIntervalMinutes} min")
-                        Slider(value = oatCfg.autoSweepIntervalMinutes.toFloat(), onValueChange = { v ->
-                            controller.updateOatAirflowConfig { it.copy(autoSweepIntervalMinutes = (v / 15f).roundToInt() * 15) }
-                        }, valueRange = 15f..120f)
+                        val previewInterval = ((sweepIntervalDraft / 15f).roundToInt() * 15).coerceIn(15, 120)
+                        Text("Auto Sweep Interval: $previewInterval min")
+                        Slider(
+                            value = sweepIntervalDraft,
+                            onValueChange = { sweepIntervalDraft = it },
+                            onValueChangeFinished = {
+                                val next = ((sweepIntervalDraft / 15f).roundToInt() * 15).coerceIn(15, 120)
+                                if (next != oatCfg.autoSweepIntervalMinutes) {
+                                    controller.updateOatAirflowConfig { it.copy(autoSweepIntervalMinutes = next) }
+                                }
+                            },
+                            valueRange = 15f..120f,
+                        )
                     }
                 }
                 val anySweeping = oatByZone.values.any { it.sweepInProgress }

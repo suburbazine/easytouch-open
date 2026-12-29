@@ -13,15 +13,20 @@ import dev.easytouch.rv.protocol.ThermostatStatus
 import dev.easytouch.rv.protocol.ZoneConfig
 import dev.easytouch.rv.sensors.BtEnvSensorDecoder
 import dev.easytouch.rv.sensors.BtSensorReading
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -35,7 +40,11 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import java.io.BufferedWriter
 import java.io.File
+import java.io.IOException
 import java.io.OutputStreamWriter
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -66,6 +75,7 @@ class DesktopBleBridge(
 ) {
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
     private val writeMutex = Mutex()
+    private val opMutex = Mutex()
     private val seq = AtomicInteger(1)
     private val pending = ConcurrentHashMap<String, CompletableDeferred<JsonObject>>()
 
@@ -87,9 +97,14 @@ class DesktopBleBridge(
     private val _mobPrimaryPeer = MutableStateFlow<MobPeerInfo?>(null)
     val mobPrimaryPeer: StateFlow<MobPeerInfo?> = _mobPrimaryPeer.asStateFlow()
 
-    private var process: Process? = null
-    private var stdinWriter: BufferedWriter? = null
+    @Volatile private var process: Process? = null
+    @Volatile private var stdinWriter: BufferedWriter? = null
+    @Volatile private var shuttingDown: Boolean = false
     @Volatile private var modelPrefix: String = ""
+
+    @Volatile
+    var connectedMac: String? = null
+        private set
 
     fun startIfAvailable() {
         scope.launch(Dispatchers.IO) {
@@ -106,49 +121,82 @@ class DesktopBleBridge(
             }
 
             try {
+                shuttingDown = false
                 val proc = ProcessBuilder(pythonCmd, "-u", scriptFile.absolutePath)
                     .redirectErrorStream(false)
                     .start()
                 process = proc
                 stdinWriter = BufferedWriter(OutputStreamWriter(proc.outputStream, Charsets.UTF_8))
 
-                val readyDeferred = CompletableDeferred<String>()
+                // Drain stderr continuously so OS 4KB pipe buffers never deadlock ble_bridge.py
                 launch(Dispatchers.IO) {
-                    proc.inputStream.bufferedReader().useLines { lines ->
-                        for (line in lines) {
-                            val obj = runCatching { json.parseToJsonElement(line).jsonObject }.getOrNull() ?: continue
-                            when (obj["event"]?.jsonPrimitive?.contentOrNull) {
-                                "ready" -> {
-                                    val ver = obj["bleak_version"]?.jsonPrimitive?.contentOrNull ?: "ok"
-                                    readyDeferred.complete(ver)
-                                }
-                                "error" -> {
-                                    val msg = obj["message"]?.jsonPrimitive?.contentOrNull ?: "BLE bridge error"
-                                    readyDeferred.completeExceptionally(IllegalStateException(msg))
-                                }
-                                "sensor_scan" -> {
-                                    _sensorScanActive.value = obj["active"]?.jsonPrimitive?.booleanOrNull == true
-                                }
-                                "ble_adv" -> handleBleAdv(obj)
-                                else -> {
-                                    val id = obj["id"]?.jsonPrimitive?.contentOrNull
-                                    if (!id.isNullOrEmpty()) {
-                                        pending.remove(id)?.complete(obj)
-                                    }
+                    runCatching {
+                        proc.errorStream.bufferedReader(Charsets.UTF_8).useLines { errLines ->
+                            for (errLine in errLines) {
+                                if (errLine.isNotBlank()) {
+                                    logger.d(LogCategory.BLE, "ble_bridge stderr: $errLine")
                                 }
                             }
                         }
                     }
-                    _connected.value = false
-                    _sensorScanActive.value = false
                 }
 
-                val version = withTimeoutOrNull(5_000L) { readyDeferred.await() }
+                val readyDeferred = CompletableDeferred<String>()
+                launch(Dispatchers.IO) {
+                    try {
+                        proc.inputStream.bufferedReader(Charsets.UTF_8).useLines { lines ->
+                            for (line in lines) {
+                                val obj = runCatching { json.parseToJsonElement(line).jsonObject }.getOrNull() ?: continue
+                                when (obj["event"]?.jsonPrimitive?.contentOrNull) {
+                                    "ready" -> {
+                                        val ver = obj["bleak_version"]?.jsonPrimitive?.contentOrNull ?: "ok"
+                                        readyDeferred.complete(ver)
+                                    }
+                                    "error" -> {
+                                        val msg = obj["message"]?.jsonPrimitive?.contentOrNull ?: "BLE bridge error"
+                                        readyDeferred.completeExceptionally(IllegalStateException(msg))
+                                    }
+                                    "sensor_scan" -> {
+                                        _sensorScanActive.value = obj["active"]?.jsonPrimitive?.booleanOrNull == true
+                                    }
+                                    "disconnected" -> {
+                                        _connected.value = false
+                                        connectedMac = null
+                                    }
+                                    "ble_adv" -> handleBleAdv(obj)
+                                }
+                                val id = obj["id"]?.jsonPrimitive?.contentOrNull
+                                if (!id.isNullOrEmpty()) {
+                                    pending.remove(id)?.complete(obj)
+                                }
+                            }
+                        }
+                    } finally {
+                        _connected.value = false
+                        connectedMac = null
+                        _sensorScanActive.value = false
+                        failAllPending("BLE helper exited unexpectedly")
+                        if (!readyDeferred.isCompleted) {
+                            readyDeferred.completeExceptionally(IllegalStateException("BLE helper exited before ready"))
+                        }
+                        if (!shuttingDown && _availability.value is DesktopBleAvailability.Ready) {
+                            _availability.value = DesktopBleAvailability.Unavailable("BLE helper exited unexpectedly")
+                            logger.e(LogCategory.BLE, "Desktop BLE helper process exited unexpectedly")
+                        }
+                    }
+                }
+
+                val version = withTimeoutOrNull(5_000L) {
+                    runCatching { readyDeferred.await() }.getOrNull()
+                }
                 if (version != null) {
                     _availability.value = DesktopBleAvailability.Ready(version)
                     logger.i(LogCategory.BLE, "Desktop BLE bridge ready (bleak $version)")
                 } else {
+                    shuttingDown = true
                     proc.destroyForcibly()
+                    process = null
+                    stdinWriter = null
                     _availability.value = DesktopBleAvailability.Unavailable(
                         "Python found ($pythonCmd), but `bleak` is not installed. Run `pip install bleak` for local BLE.",
                     )
@@ -161,10 +209,21 @@ class DesktopBleBridge(
         }
     }
 
+    private fun failAllPending(reason: String) {
+        val errObj = buildJsonObject {
+            put("ok", false)
+            put("error", reason)
+        }
+        for (id in pending.keys.toList()) {
+            pending.remove(id)?.complete(errObj)
+        }
+    }
+
     private fun handleBleAdv(obj: JsonObject) {
         val mac = obj["mac"]?.jsonPrimitive?.contentOrNull?.uppercase() ?: return
         val name = obj["name"]?.jsonPrimitive?.contentOrNull.orEmpty()
         val rssi = obj["rssi"]?.jsonPrimitive?.intOrNull ?: -100
+        val now = System.currentTimeMillis()
 
         val mfg = hashMapOf<Int, ByteArray>()
         (obj["mfg"] as? JsonObject)?.forEach { (k, v) ->
@@ -180,7 +239,7 @@ class DesktopBleBridge(
                         operatorId24 = mob.operatorId24,
                         operatorName = mob.operatorName.ifBlank { "Op-${mob.operatorId24.toString(16).takeLast(3)}" },
                         rssi = rssi,
-                        lastSeenMs = System.currentTimeMillis(),
+                        lastSeenMs = now,
                         virtualControlActive = mob.virtualControlActive,
                         appForeground = mob.appForeground,
                     )
@@ -213,10 +272,18 @@ class DesktopBleBridge(
             radonBqM3 = decoded.radonBqM3,
             batteryPercent = decoded.batteryPercent,
             rssi = rssi,
-            timestampMs = System.currentTimeMillis(),
+            timestampMs = now,
             smartHomeDisabledHint = decoded.smartHomeDisabledHint,
         )
-        _sensorReadings.value = _sensorReadings.value + (mac to reading)
+        val cutoff = now - SENSOR_STALE_PRUNE_MS
+        _sensorReadings.update { current ->
+            val base = if (current.size > 64 || current.values.any { it.timestampMs < cutoff }) {
+                current.filterValues { it.timestampMs >= cutoff }
+            } else {
+                current
+            }
+            base + (mac to reading)
+        }
     }
 
     private suspend fun sendRequest(body: JsonObject, timeoutMs: Long = 10_000L): JsonObject? {
@@ -228,34 +295,33 @@ class DesktopBleBridge(
         }
         val deferred = CompletableDeferred<JsonObject>()
         pending[id] = deferred
-        val ok = writeMutex.withLock {
-            runCatching {
-                writer.write(withId.toString())
-                writer.newLine()
-                writer.flush()
-                true
-            }.getOrDefault(false)
-        }
-        if (!ok) {
+        try {
+            val ok = writeMutex.withLock {
+                runCatching {
+                    writer.write(withId.toString())
+                    writer.newLine()
+                    writer.flush()
+                    true
+                }.getOrDefault(false)
+            }
+            if (!ok) return null
+            return withTimeoutOrNull(timeoutMs) { deferred.await() }
+        } finally {
             pending.remove(id)
-            return null
-        }
-        return withTimeoutOrNull(timeoutMs) { deferred.await() }.also {
-            if (it == null) pending.remove(id)
         }
     }
 
-    suspend fun scanThermostats(timeoutSec: Int = 6): List<DesktopDiscoveredBle> {
-        if (_availability.value !is DesktopBleAvailability.Ready) return emptyList()
+    suspend fun scanThermostats(timeoutSec: Int = 6): List<DesktopDiscoveredBle> = opMutex.withLock {
+        if (_availability.value !is DesktopBleAvailability.Ready) return@withLock emptyList()
         val resp = sendRequest(
             buildJsonObject {
                 put("cmd", "scan_thermostats")
                 put("timeout", timeoutSec)
             },
             timeoutMs = (timeoutSec + 5) * 1_000L,
-        ) ?: return emptyList()
-        val arr = resp["devices"] as? JsonArray ?: return emptyList()
-        return arr.mapNotNull { el ->
+        ) ?: return@withLock emptyList()
+        val arr = resp["devices"] as? JsonArray ?: return@withLock emptyList()
+        arr.mapNotNull { el ->
             val o = el as? JsonObject ?: return@mapNotNull null
             DesktopDiscoveredBle(
                 mac = o["mac"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null,
@@ -265,25 +331,45 @@ class DesktopBleBridge(
         }
     }
 
-    suspend fun connect(mac: String, passcode: String, preferNoResponse: Boolean, prefix: String): Boolean {
-        if (_availability.value !is DesktopBleAvailability.Ready) return false
+    suspend fun connect(mac: String, passcode: String, preferNoResponse: Boolean, prefix: String): Boolean = opMutex.withLock {
+        if (_availability.value !is DesktopBleAvailability.Ready) return@withLock false
+        val normalizedMac = mac.uppercase()
         modelPrefix = prefix
         _authFailed.value = false
-        val resp = sendRequest(
-            buildJsonObject {
-                put("cmd", "connect")
-                put("mac", mac)
-                put("passcode", passcode)
-                put("prefer_no_response", preferNoResponse)
-            },
-            timeoutMs = 18_000L,
-        ) ?: return false
-        val ok = resp["ok"]?.jsonPrimitive?.booleanOrNull == true
-        if (!ok && resp["auth_failed"]?.jsonPrimitive?.booleanOrNull == true) {
-            _authFailed.value = true
+        try {
+            val resp = sendRequest(
+                buildJsonObject {
+                    put("cmd", "connect")
+                    put("mac", normalizedMac)
+                    put("passcode", passcode)
+                    put("prefer_no_response", preferNoResponse)
+                },
+                timeoutMs = 20_000L,
+            )
+            if (resp == null) {
+                _connected.value = false
+                connectedMac = null
+                logger.w(LogCategory.BLE, "Desktop BLE connect timed out for $normalizedMac — sending best-effort disconnect")
+                withContext(NonCancellable) {
+                    sendRequest(buildJsonObject { put("cmd", "disconnect") }, timeoutMs = 3_000L)
+                }
+                return@withLock false
+            }
+            val ok = resp["ok"]?.jsonPrimitive?.booleanOrNull == true
+            if (!ok && resp["auth_failed"]?.jsonPrimitive?.booleanOrNull == true) {
+                _authFailed.value = true
+            }
+            _connected.value = ok
+            connectedMac = if (ok) normalizedMac else null
+            ok
+        } catch (ce: CancellationException) {
+            _connected.value = false
+            connectedMac = null
+            withContext(NonCancellable) {
+                sendRequest(buildJsonObject { put("cmd", "disconnect") }, timeoutMs = 3_000L)
+            }
+            throw ce
         }
-        _connected.value = ok
-        return ok
     }
 
     suspend fun fetchStatus(email: String? = null): ThermostatStatus? {
@@ -315,8 +401,8 @@ class DesktopBleBridge(
         return EasyTouchCodec.parseExtraData(raw, modelPrefix)
     }
 
-    private suspend fun exchange(payloadJson: String, expectRt: String?): String? {
-        if (!_connected.value) return null
+    private suspend fun exchange(payloadJson: String, expectRt: String?): String? = opMutex.withLock {
+        if (!_connected.value) return@withLock null
         logger.d(LogCategory.PROTOCOL, "BLE -> $payloadJson")
         val resp = sendRequest(
             buildJsonObject {
@@ -326,39 +412,56 @@ class DesktopBleBridge(
                 put("timeout", 6)
             },
             timeoutMs = 9_000L,
-        ) ?: return null
+        ) ?: return@withLock null
         if (resp["ok"]?.jsonPrimitive?.booleanOrNull != true) {
             logger.w(LogCategory.BLE, "Desktop BLE exchange error: ${resp["error"]?.jsonPrimitive?.contentOrNull}")
-            return null
+            return@withLock null
         }
         val payload = resp["payload"]?.jsonPrimitive?.contentOrNull
         if (payload != null) logger.d(LogCategory.PROTOCOL, "BLE <- $payload")
-        return payload
+        payload
     }
 
-    suspend fun disconnect() {
+    suspend fun disconnect() = opMutex.withLock {
         _connected.value = false
+        connectedMac = null
         sendRequest(buildJsonObject { put("cmd", "disconnect") }, timeoutMs = 3_000L)
     }
 
     fun startSensorScan() {
         scope.launch(Dispatchers.IO) {
-            sendRequest(buildJsonObject { put("cmd", "start_sensor_scan") }, timeoutMs = 2_000L)
+            opMutex.withLock {
+                sendRequest(buildJsonObject { put("cmd", "start_sensor_scan") }, timeoutMs = 3_000L)
+            }
         }
     }
 
     fun stopSensorScan() {
         scope.launch(Dispatchers.IO) {
-            sendRequest(buildJsonObject { put("cmd", "stop_sensor_scan") }, timeoutMs = 2_000L)
+            opMutex.withLock {
+                sendRequest(buildJsonObject { put("cmd", "stop_sensor_scan") }, timeoutMs = 3_000L)
+            }
         }
     }
 
     fun shutdown() {
+        shuttingDown = true
+        _connected.value = false
+        connectedMac = null
+        _sensorScanActive.value = false
         runCatching {
-            stdinWriter?.write("""{"cmd":"quit"}""" + "\n")
-            stdinWriter?.flush()
+            runBlocking {
+                withTimeoutOrNull(1_000L) {
+                    writeMutex.withLock {
+                        stdinWriter?.write("""{"cmd":"quit"}""" + "\n")
+                        stdinWriter?.flush()
+                    }
+                }
+            }
         }
+        failAllPending("BLE helper shutting down")
         runCatching { process?.destroy() }
+        stdinWriter = null
         process = null
     }
 
@@ -367,7 +470,29 @@ class DesktopBleBridge(
         dir.mkdirs()
         val target = File(dir, "ble_bridge.py")
         val stream = javaClass.classLoader.getResourceAsStream("ble_bridge.py") ?: return null
-        stream.use { input -> target.outputStream().use { input.copyTo(it) } }
+        val tmpPath = Files.createTempFile(dir.toPath(), ".ble_bridge.", ".py.tmp")
+        try {
+            stream.use { input ->
+                Files.newOutputStream(tmpPath).use { out -> input.copyTo(out) }
+            }
+            try {
+                Files.move(
+                    tmpPath,
+                    target.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE,
+                )
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(tmpPath, target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            } catch (_: UnsupportedOperationException) {
+                Files.move(tmpPath, target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            } catch (_: IOException) {
+                Files.move(tmpPath, target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            }
+        } catch (t: Throwable) {
+            runCatching { Files.deleteIfExists(tmpPath) }
+            throw t
+        }
         target
     }.getOrNull()
 
@@ -392,5 +517,9 @@ class DesktopBleBridge(
         return ByteArray(clean.length / 2) { i ->
             clean.substring(i * 2, i * 2 + 2).toInt(16).toByte()
         }
+    }
+
+    companion object {
+        private const val SENSOR_STALE_PRUNE_MS = 30 * 60_000L
     }
 }

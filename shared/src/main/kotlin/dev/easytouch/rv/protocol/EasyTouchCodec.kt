@@ -9,9 +9,7 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 
 /**
@@ -24,6 +22,9 @@ object EasyTouchCodec {
         isLenient = true
     }
 
+    private fun JsonElement?.asStringOrNull(): String? = (this as? JsonPrimitive)?.contentOrNull
+    private fun JsonElement?.asIntOrNull(): Int? = (this as? JsonPrimitive)?.intOrNull
+
     fun parseJsonObject(raw: String): JsonObject? {
         val trimmed = raw.trim()
         if (!trimmed.startsWith("{")) return null
@@ -35,7 +36,7 @@ object EasyTouchCodec {
         if (obj.containsKey("Invalid") && obj.containsKey("Sent_type")) {
             return ResponseType.INVALID
         }
-        val rt = obj["RT"]?.jsonPrimitive?.contentOrNull
+        val rt = obj["RT"].asStringOrNull()
         return when (rt) {
             "Status" -> ResponseType.STATUS
             "Config" -> ResponseType.CONFIG
@@ -111,15 +112,13 @@ object EasyTouchCodec {
     fun buildAwayModeChange(away: Boolean): String =
         buildChange(zone = 0, changes = mapOf("hA" to if (away) 1 else 0))
 
-    fun buildScheduleToggle(enabled: Boolean, currentClockFlags: Int = 0): String {
-        val nextFlags = if (enabled) currentClockFlags or 0x02 else currentClockFlags and 0x02.inv()
-        return buildChange(
-            zone = 0,
-            changes = mapOf(
-                "Schedule" to if (enabled) 1 else 0,
-                "clockFlags" to nextFlags,
-            ),
-        )
+    fun buildScheduleToggle(enabled: Boolean, currentClockFlags: Int? = null): String {
+        val changes = linkedMapOf<String, Any>("Schedule" to if (enabled) 1 else 0)
+        if (currentClockFlags != null) {
+            val nextFlags = if (enabled) currentClockFlags or 0x02 else currentClockFlags and 0x02.inv()
+            changes["clockFlags"] = nextFlags
+        }
+        return buildChange(zone = 0, changes = changes)
     }
 
     fun buildAlertLimitsChange(pushEnabled: Boolean, upperF: Int, lowerF: Int): String {
@@ -148,10 +147,19 @@ object EasyTouchCodec {
         put("Type", "Change")
         put("day", dayIndex.coerceIn(0, 6))
         put("data", buildJsonArray {
+            val deadband = EasyTouchConstants.AUTO_DEADBAND_F
             for (ev in events) {
+                var heatSp = ev.heatSp.coerceIn(40, 99)
+                var coolSp = ev.coolSp.coerceIn(40, 99)
+                if (coolSp < heatSp + deadband) {
+                    coolSp = (heatSp + deadband).coerceAtMost(99)
+                    if (coolSp < heatSp + deadband) {
+                        heatSp = (coolSp - deadband).coerceAtLeast(40)
+                    }
+                }
                 add(JsonPrimitive(ev.packedTime()))
-                add(JsonPrimitive(ev.heatSp))
-                add(JsonPrimitive(ev.coolSp))
+                add(JsonPrimitive(heatSp))
+                add(JsonPrimitive(coolSp))
                 add(JsonPrimitive(ev.packedModeZones()))
                 add(JsonPrimitive(FanEncoding.sanitizeForWrite(ev.fanRaw)))
             }
@@ -180,21 +188,22 @@ object EasyTouchCodec {
         val obj = parseJsonObject(raw) ?: return null
         val zSts = obj["Z_sts"] as? JsonObject ?: return null
 
-        val serial = obj["SN"]?.jsonPrimitive?.contentOrNull.orEmpty()
-        val rev = obj["REV"]?.jsonPrimitive?.contentOrNull
+        val serial = obj["SN"].asStringOrNull().orEmpty()
+        val rev = obj["REV"].asStringOrNull()
         val prefix = EasyTouchConstants.modelPrefixFromSerial(serial).ifEmpty { modelPrefixHint }
 
-        val prm = (obj["PRM"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.intOrNull }.orEmpty()
+        // Preserve positional indices in PRM even if an entry is null or non-primitive
+        val prm: List<Int?> = (obj["PRM"] as? JsonArray)?.map { it.asIntOrNull() }.orEmpty()
         val displayedZone = prm.getOrNull(0) ?: 0
         val prmFlags = prm.getOrNull(1)
         val weatherTemp = prm.getOrNull(2)?.takeIf { EasyTouchConstants.isValidTempF(it) }
         val faceplateTemp = prm.getOrNull(3)?.takeIf { EasyTouchConstants.isValidTempF(it) }
 
         // Power can come from top-level "PWR" (BB01 on 350-series) OR PRM[1] bit 0x08
-        val pwrStr = obj["PWR"]?.jsonPrimitive?.contentOrNull
-        val systemPower: Boolean? = when (pwrStr) {
-            "On" -> true
-            "Off" -> false
+        val pwrStr = obj["PWR"].asStringOrNull()?.trim()
+        val systemPower: Boolean? = when {
+            pwrStr.equals("On", ignoreCase = true) -> true
+            pwrStr.equals("Off", ignoreCase = true) -> false
             else -> prmFlags?.let { (it and EasyTouchConstants.PRM_FLAG_SYSTEM_POWER) != 0 }
         }
 
@@ -203,26 +212,40 @@ object EasyTouchCodec {
             val zoneId = key.toIntOrNull() ?: continue
             val arr = value as? JsonArray ?: continue
             if (arr.size < EasyTouchConstants.MIN_ZONE_ARRAY_SIZE) continue
-            val ints = arr.map { it.jsonPrimitive.intOrNull ?: 0 }
-            val rawOutside = ints[EasyTouchConstants.IDX_OUTSIDE_TEMP]
+            val nullableInts = arr.map { it.asIntOrNull() }
+            val rawOutside = nullableInts[EasyTouchConstants.IDX_OUTSIDE_TEMP]
+            val rawInside = nullableInts[EasyTouchConstants.IDX_INSIDE_TEMP]
+            val insideValid = EasyTouchConstants.isValidTempF(rawInside)
+            val rawFault = nullableInts[EasyTouchConstants.IDX_FAULT] ?: 0
+            val effectiveFault = if (!insideValid && rawFault == 0) {
+                FaultCode.BAD_INDOOR_SENSOR.code
+            } else {
+                rawFault
+            }
+            val effectiveInside = if (insideValid) {
+                rawInside!!
+            } else {
+                // Keep invalid sentinel (e.g. 255) instead of coercing null/bad indoor reading to 0°F
+                rawInside?.takeIf { !EasyTouchConstants.isValidTempF(it) } ?: 255
+            }
             zones[zoneId] = ZoneStatus(
                 zoneId = zoneId,
-                autoHeatSp = ints[EasyTouchConstants.IDX_AUTO_HEAT_SP],
-                autoCoolSp = ints[EasyTouchConstants.IDX_AUTO_COOL_SP],
-                coolSp = ints[EasyTouchConstants.IDX_COOL_SP],
-                heatSp = ints[EasyTouchConstants.IDX_HEAT_SP],
-                drySp = ints[EasyTouchConstants.IDX_DRY_SP],
-                humiditySp = ints[EasyTouchConstants.IDX_HUMIDITY_SP],
-                fanOnlyRaw = ints[EasyTouchConstants.IDX_FAN_FAN_ONLY],
-                coolFanRaw = ints[EasyTouchConstants.IDX_FAN_COOL],
-                eleFanRaw = ints[EasyTouchConstants.IDX_FAN_ELECTRIC],
-                autoFanRaw = ints[EasyTouchConstants.IDX_FAN_AUTO],
-                modeNum = ints[EasyTouchConstants.IDX_MODE],
-                gasFanRaw = ints[EasyTouchConstants.IDX_FAN_GAS],
-                insideTempF = ints[EasyTouchConstants.IDX_INSIDE_TEMP],
-                outsideTempF = rawOutside.takeIf { EasyTouchConstants.isValidTempF(it) },
-                faultCode = ints[EasyTouchConstants.IDX_FAULT],
-                activityRaw = ints[EasyTouchConstants.IDX_ACTIVITY],
+                autoHeatSp = nullableInts[EasyTouchConstants.IDX_AUTO_HEAT_SP] ?: 0,
+                autoCoolSp = nullableInts[EasyTouchConstants.IDX_AUTO_COOL_SP] ?: 0,
+                coolSp = nullableInts[EasyTouchConstants.IDX_COOL_SP] ?: 0,
+                heatSp = nullableInts[EasyTouchConstants.IDX_HEAT_SP] ?: 0,
+                drySp = nullableInts[EasyTouchConstants.IDX_DRY_SP] ?: 0,
+                humiditySp = nullableInts[EasyTouchConstants.IDX_HUMIDITY_SP] ?: 0,
+                fanOnlyRaw = nullableInts[EasyTouchConstants.IDX_FAN_FAN_ONLY] ?: 0,
+                coolFanRaw = nullableInts[EasyTouchConstants.IDX_FAN_COOL] ?: 0,
+                eleFanRaw = nullableInts[EasyTouchConstants.IDX_FAN_ELECTRIC] ?: 0,
+                autoFanRaw = nullableInts[EasyTouchConstants.IDX_FAN_AUTO] ?: 0,
+                modeNum = nullableInts[EasyTouchConstants.IDX_MODE] ?: 0,
+                gasFanRaw = nullableInts[EasyTouchConstants.IDX_FAN_GAS] ?: 0,
+                insideTempF = effectiveInside,
+                outsideTempF = rawOutside?.takeIf { EasyTouchConstants.isValidTempF(it) },
+                faultCode = effectiveFault,
+                activityRaw = nullableInts[EasyTouchConstants.IDX_ACTIVITY] ?: 0,
             )
         }
 
@@ -244,8 +267,8 @@ object EasyTouchCodec {
             supportsAway = obj.containsKey("hA"),
             weatherTempF = weatherTemp,
             faceplateTempF = faceplateTemp,
-            alertUpperF = obj["alertUL"]?.jsonPrimitive?.intOrNull,
-            alertLowerF = obj["alertLL"]?.jsonPrimitive?.intOrNull,
+            alertUpperF = obj["alertUL"].asIntOrNull(),
+            alertLowerF = obj["alertLL"].asIntOrNull(),
             zones = zones,
             receivedAtMs = receivedAtMs,
         )
@@ -253,7 +276,7 @@ object EasyTouchCodec {
 
     fun parseZoneConfig(raw: String, expectedZone: Int? = null): ZoneConfig? {
         val obj = parseJsonObject(raw) ?: return null
-        if (obj["RT"]?.jsonPrimitive?.contentOrNull != "Config" && !obj.containsKey("CFG")) {
+        if (obj["RT"].asStringOrNull() != "Config" && !obj.containsKey("CFG")) {
             return null
         }
         val cfgElem: JsonElement = obj["CFG"] ?: return null
@@ -266,11 +289,11 @@ object EasyTouchCodec {
             else -> return null
         }
 
-        val zoneId = cfg["Zone"]?.jsonPrimitive?.intOrNull ?: expectedZone ?: return null
+        val zoneId = cfg["Zone"].asIntOrNull() ?: expectedZone ?: return null
         if (expectedZone != null && zoneId != expectedZone) return null
 
         val modes = linkedSetOf<Int>()
-        val mav = cfg["MAV"]?.jsonPrimitive?.intOrNull
+        val mav = cfg["MAV"].asIntOrNull()
         if (mav != null && mav > 0) {
             for (bit in 0 until 16) {
                 if ((mav and (1 shl bit)) != 0) modes += bit
@@ -280,18 +303,23 @@ object EasyTouchCodec {
         val ma = cfg["MA"] as? JsonArray
         if (modes.isEmpty() && ma != null) {
             for (elem in ma) {
-                elem.jsonPrimitive.intOrNull?.let { if (it in 0..16) modes += it }
+                elem.asIntOrNull()?.let { if (it in 0..16) modes += it }
             }
         }
         if (modes.isNotEmpty()) {
             modes += EasyTouchMode.OFF.code
         }
 
-        val spl = (cfg["SPL"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.intOrNull }
+        // Preserve positional indices in SPL
+        val spl = (cfg["SPL"] as? JsonArray)?.map { it.asIntOrNull() }
+        val s0 = spl?.getOrNull(0)
+        val s1 = spl?.getOrNull(1)
+        val s2 = spl?.getOrNull(2)
+        val s3 = spl?.getOrNull(3)
         val (minCool, maxCool, minHeat, maxHeat) = if (
-            spl != null && spl.size >= 4 && spl[0] < spl[1] && spl[2] < spl[3]
+            s0 != null && s1 != null && s2 != null && s3 != null && s0 < s1 && s2 < s3
         ) {
-            listOf(spl[0], spl[1], spl[2], spl[3])
+            listOf(s0, s1, s2, s3)
         } else {
             listOf(
                 EasyTouchConstants.DEFAULT_MIN_COOL_F,
@@ -301,7 +329,8 @@ object EasyTouchCodec {
             )
         }
 
-        val fa = (cfg["FA"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.intOrNull }.orEmpty()
+        // Preserve positional indices in FA (mode index -> capability byte)
+        val fa = (cfg["FA"] as? JsonArray)?.map { it.asIntOrNull() ?: 0 }.orEmpty()
         val rawMap = cfg.mapValues { (_, v) -> v.toString() }
 
         return ZoneConfig(
@@ -323,14 +352,14 @@ object EasyTouchCodec {
         receivedAtMs: Long = System.currentTimeMillis(),
     ): ExtraData? {
         val obj = parseJsonObject(raw) ?: return null
-        if (obj["RT"]?.jsonPrimitive?.contentOrNull != "ExtraData") return null
+        if (obj["RT"].asStringOrNull() != "ExtraData") return null
 
-        val zoneId = obj["Zone"]?.jsonPrimitive?.intOrNull ?: 0
-        val ss = obj["SS"]?.jsonPrimitive?.intOrNull ?: 0
-        val osBits = obj["OS"]?.jsonPrimitive?.intOrNull ?: 0
+        val zoneId = obj["Zone"].asIntOrNull() ?: 0
+        val ss = obj["SS"].asIntOrNull() ?: 0
+        val osBits = obj["OS"].asIntOrNull() ?: 0
 
         fun tempField(key: String, zeroInvalid: Boolean = false, atwood: Boolean = false): Int? {
-            val v = obj[key]?.jsonPrimitive?.intOrNull ?: return null
+            val v = obj[key].asIntOrNull() ?: return null
             if (v == 255) return null
             if (zeroInvalid && v == 0) return null
             if (atwood && v >= 200) return null
@@ -350,7 +379,7 @@ object EasyTouchCodec {
                 outsideAir = tempField("OAT")
                 insideCoil = tempField("InCoil")
                 outsideCoil = tempField("OutCoil")
-                obj["VDC"]?.jsonPrimitive?.intOrNull?.let { rawVdc ->
+                obj["VDC"].asIntOrNull()?.let { rawVdc ->
                     val volts = rawVdc / 100.0
                     if (volts in 8.0..20.0) vdc = volts
                 }
@@ -363,13 +392,13 @@ object EasyTouchCodec {
                 flags["EH Override Available"] = (ss and 0x04) != 0
                 flags["EH Override Active"] = (ss and 0x08) != 0
                 flags["EH Lockout"] = (ss and 0x10) != 0
-                flags["Cycle Delay"] = ((obj["Output"]?.jsonPrimitive?.intOrNull ?: 0) and 0x20) != 0
+                flags["Cycle Delay"] = ((obj["Output"].asIntOrNull() ?: 0) and 0x20) != 0
             }
             "351" -> {
                 insideCoil = tempField("FS", zeroInvalid = true)
                 outsideAir = tempField("OAT", zeroInvalid = true)
                 flags["Remote Sensor"] = (ss and 0x200) != 0
-                flags["Gas Override Enabled"] = ((obj["GCE"]?.jsonPrimitive?.intOrNull ?: 0) and 0x01) != 0
+                flags["Gas Override Enabled"] = ((obj["GCE"].asIntOrNull() ?: 0) and 0x01) != 0
                 flags["Gas Override Active"] = (ss and 0x01) != 0
                 flags["Defrost / Gas Lockout"] = (ss and 0x02) != 0
             }
@@ -402,7 +431,7 @@ object EasyTouchCodec {
                 flags["Start Delay"] = (osBits and 0x40) != 0
             }
             "358" -> {
-                flags["Remote Sensor"] = (obj["useFPS"]?.jsonPrimitive?.intOrNull ?: 0) == 0
+                flags["Remote Sensor"] = (obj["useFPS"].asIntOrNull() ?: 0) == 0
                 faceplate = tempField("fPlate", atwood = true)
                 roomSensor = tempField("RMSen", atwood = true)
                 insideCoil = tempField("InCoil", atwood = true)
@@ -432,17 +461,23 @@ object EasyTouchCodec {
 
     fun parseScheduleDay(raw: String): ScheduleDay? {
         val obj = parseJsonObject(raw) ?: return null
-        if (obj["RT"]?.jsonPrimitive?.contentOrNull != "Schedule") return null
-        val day = obj["DAY"]?.jsonPrimitive?.intOrNull ?: return null
+        if (obj["RT"].asStringOrNull() != "Schedule") return null
+        val day = obj["DAY"].asIntOrNull() ?: return null
         val evntObj = obj["EVNT"] as? JsonObject ?: return ScheduleDay(day, emptyList())
 
         val events = mutableListOf<ScheduleEvent>()
         val sortedKeys = evntObj.keys.sortedBy { it.toIntOrNull() ?: Int.MAX_VALUE }
         for (k in sortedKeys) {
             val arr = evntObj[k] as? JsonArray ?: continue
-            val ints = arr.mapNotNull { it.jsonPrimitive.intOrNull }
-            if (ints.size >= 5) {
-                events += ScheduleEvent.fromFiveInts(ints[0], ints[1], ints[2], ints[3], ints[4])
+            // Preserve positional indices in EVNT 5-int tuples
+            val ints = arr.map { it.asIntOrNull() }
+            val i0 = ints.getOrNull(0)
+            val i1 = ints.getOrNull(1)
+            val i2 = ints.getOrNull(2)
+            val i3 = ints.getOrNull(3)
+            val i4 = ints.getOrNull(4)
+            if (i0 != null && i1 != null && i2 != null && i3 != null && i4 != null) {
+                events += ScheduleEvent.fromFiveInts(i0, i1, i2, i3, i4)
             }
         }
         return ScheduleDay(dayIndex = day, events = events)
@@ -450,9 +485,9 @@ object EasyTouchCodec {
 
     fun parseSsidScan(raw: String): WifiScanState? {
         val obj = parseJsonObject(raw) ?: return null
-        if (obj["RT"]?.jsonPrimitive?.contentOrNull != "SSID") return null
-        val statusText = obj["Status"]?.jsonPrimitive?.contentOrNull
-            ?: obj["State"]?.jsonPrimitive?.contentOrNull
+        if (obj["RT"].asStringOrNull() != "SSID") return null
+        val statusText = obj["Status"].asStringOrNull()
+            ?: obj["State"].asStringOrNull()
         if (statusText == "START" || statusText == "RUNNING") {
             return WifiScanState(inProgress = true, ssids = emptyList())
         }
@@ -460,7 +495,7 @@ object EasyTouchCodec {
         val ssidArray = entries?.get("SSIDs") as? JsonArray
             ?: obj["SSIDs"] as? JsonArray
         val ssids = ssidArray
-            ?.mapNotNull { it.jsonPrimitive.contentOrNull?.takeIf { s -> s.isNotBlank() } }
+            ?.mapNotNull { it.asStringOrNull()?.takeIf { s -> s.isNotBlank() } }
             ?.distinct()
             .orEmpty()
         val inProgress = ssids.isEmpty() && obj["count"] == null

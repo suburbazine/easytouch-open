@@ -11,8 +11,13 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.io.IOException
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.FileSystems
 import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.nio.file.attribute.PosixFilePermission
+import java.nio.file.attribute.PosixFilePermissions
 import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
@@ -26,7 +31,7 @@ private data class DesktopVaultPayload(
 
 /**
  * Cross-platform desktop state & AES-256-GCM encrypted vault stored in ~/.easytouch-open/
- * with owner-only file permissions (0600 on macOS/Linux).
+ * with atomic temp-file replacement and owner-only file permissions (0600 on macOS/Linux).
  */
 class DesktopStorage(
     baseDir: File = File(System.getProperty("user.home"), ".easytouch-open"),
@@ -40,6 +45,12 @@ class DesktopStorage(
         encodeDefaults = true
     }
     private val lock = Any()
+    private val isPosixFs: Boolean = runCatching {
+        FileSystems.getDefault().supportedFileAttributeViews().contains("posix")
+    }.getOrDefault(false)
+
+    @Volatile
+    var onError: ((String) -> Unit)? = null
 
     init {
         baseDir.mkdirs()
@@ -52,20 +63,85 @@ class DesktopStorage(
     private val _preferences = MutableStateFlow(initial.preferences)
     val preferences: StateFlow<AppPreferences> = _preferences.asStateFlow()
 
+    private fun logError(message: String, t: Throwable? = null) {
+        val full = if (t != null) "$message: ${t.javaClass.simpleName}: ${t.message}" else message
+        System.err.println("[DesktopStorage] $full")
+        onError?.invoke(full)
+    }
+
     private fun restrictPermissions(file: File) {
-        runCatching {
-            val perms = setOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE)
-            Files.setPosixFilePermissions(file.toPath(), perms)
+        if (isPosixFs) {
+            runCatching {
+                val perms = setOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE)
+                Files.setPosixFilePermissions(file.toPath(), perms)
+            }
+        } else {
+            runCatching {
+                file.setReadable(false, false)
+                file.setReadable(true, true)
+                file.setWritable(false, false)
+                file.setWritable(true, true)
+            }
+        }
+    }
+
+    private fun atomicWriteBytes(target: File, data: ByteArray, ownerOnly: Boolean) {
+        val parent = target.parentFile ?: File(".")
+        parent.mkdirs()
+        val tmpPath = if (ownerOnly && isPosixFs) {
+            val attr = PosixFilePermissions.asFileAttribute(
+                setOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE),
+            )
+            Files.createTempFile(parent.toPath(), ".${target.name}.", ".tmp", attr)
+        } else {
+            Files.createTempFile(parent.toPath(), ".${target.name}.", ".tmp")
+        }
+        try {
+            if (ownerOnly) {
+                restrictPermissions(tmpPath.toFile())
+            }
+            Files.write(tmpPath, data)
+            if (ownerOnly) {
+                restrictPermissions(tmpPath.toFile())
+            }
+            try {
+                Files.move(
+                    tmpPath,
+                    target.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE,
+                )
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(tmpPath, target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            } catch (_: UnsupportedOperationException) {
+                Files.move(tmpPath, target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            } catch (_: IOException) {
+                Files.move(tmpPath, target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            }
+        } catch (t: Throwable) {
+            runCatching { Files.deleteIfExists(tmpPath) }
+            throw t
         }
     }
 
     private fun getOrCreateAesKey(): SecretKeySpec {
-        if (keyFile.exists() && keyFile.length() == 32L) {
-            return SecretKeySpec(keyFile.readBytes(), "AES")
+        if (keyFile.exists()) {
+            val existing = keyFile.readBytes()
+            if (existing.size == 32) {
+                return SecretKeySpec(existing, "AES")
+            }
+            if (vaultFile.exists() && vaultFile.length() > 0L) {
+                throw IllegalStateException(
+                    "Refusing to overwrite invalid .vault.key (${existing.size} bytes) while vault.bin exists",
+                )
+            }
+        } else if (vaultFile.exists() && vaultFile.length() > 0L) {
+            throw IllegalStateException(
+                "Refusing to generate a fresh .vault.key while vault.bin already exists",
+            )
         }
         val key = ByteArray(32).also { SecureRandom().nextBytes(it) }
-        keyFile.writeBytes(key)
-        restrictPermissions(keyFile)
+        atomicWriteBytes(keyFile, key, ownerOnly = true)
         return SecretKeySpec(key, "AES")
     }
 
@@ -79,6 +155,8 @@ class DesktopStorage(
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, getOrCreateAesKey(), GCMParameterSpec(128, iv))
             json.decodeFromString<DesktopVaultPayload>(cipher.doFinal(ct).decodeToString())
+        }.onFailure {
+            logError("Failed to read/decrypt vault.bin", it)
         }.getOrDefault(DesktopVaultPayload())
     }
 
@@ -90,8 +168,7 @@ class DesktopStorage(
         val combined = ByteArray(iv.size + ct.size)
         System.arraycopy(iv, 0, combined, 0, iv.size)
         System.arraycopy(ct, 0, combined, iv.size, ct.size)
-        vaultFile.writeBytes(combined)
-        restrictPermissions(vaultFile)
+        atomicWriteBytes(vaultFile, combined, ownerOnly = true)
     }
 
     fun getBlePasscode(macOrId: String): String = synchronized(lock) {
@@ -115,21 +192,23 @@ class DesktopStorage(
     private fun loadState(): PersistedAppState {
         if (!stateFile.exists()) return PersistedAppState()
         return runCatching { json.decodeFromString<PersistedAppState>(stateFile.readText()) }
+            .onFailure { logError("Failed to load state.json", it) }
             .getOrDefault(PersistedAppState())
     }
 
     private fun persistLocked(thermostats: List<SavedThermostat>, prefs: AppPreferences) {
         runCatching {
-            val tmp = File(stateFile.parentFile, "${stateFile.name}.tmp")
-            tmp.writeText(json.encodeToString(PersistedAppState(thermostats, prefs)))
-            tmp.renameTo(stateFile)
+            val payload = json.encodeToString(PersistedAppState(thermostats, prefs)).encodeToByteArray()
+            atomicWriteBytes(stateFile, payload, ownerOnly = false)
+        }.onFailure {
+            logError("Failed to persist state.json", it)
         }
     }
 
-    fun activeThermostat(): SavedThermostat? {
+    fun activeThermostat(): SavedThermostat? = synchronized(lock) {
         val list = _thermostats.value
         val activeId = _preferences.value.activeThermostatId
-        return list.firstOrNull { it.id == activeId } ?: list.firstOrNull()
+        list.firstOrNull { it.id == activeId } ?: list.firstOrNull()
     }
 
     fun upsertThermostat(device: SavedThermostat, makeActive: Boolean = false) = synchronized(lock) {

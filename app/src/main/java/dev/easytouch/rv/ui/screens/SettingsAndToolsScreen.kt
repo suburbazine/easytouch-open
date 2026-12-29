@@ -35,10 +35,13 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -71,15 +74,24 @@ fun SettingsAndToolsScreen(
     val status = state.status
     var showRebootConfirm by remember { mutableStateOf(false) }
     var showPasscodeDialog by remember { mutableStateOf(false) }
-    var passcodeDraft by remember { mutableStateOf("") }
+    var passcodeDraft by remember(active?.id) { mutableStateOf("") }
 
-    var selectedDay by remember { mutableIntStateOf(0) }
-    var wifiSsid by remember { mutableStateOf("") }
-    var wifiPassword by remember { mutableStateOf("") }
+    var selectedDay by rememberSaveable(active?.id) { mutableIntStateOf(0) }
+    var wifiSsid by remember(active?.id) { mutableStateOf("") }
+    var wifiPassword by remember(active?.id) { mutableStateOf("") }
 
-    var alertUpper by remember(status?.alertUpperF) { mutableStateOf((status?.alertUpperF ?: 95).toString()) }
-    var alertLower by remember(status?.alertLowerF) { mutableStateOf((status?.alertLowerF ?: 45).toString()) }
-    var alertPush by remember(status?.pushEnabled) { mutableStateOf(status?.pushEnabled ?: false) }
+    var alertEdited by remember(active?.id) { mutableStateOf(false) }
+    var alertUpper by remember(active?.id) { mutableStateOf((status?.alertUpperF ?: 95).toString()) }
+    var alertLower by remember(active?.id) { mutableStateOf((status?.alertLowerF ?: 45).toString()) }
+    var alertPush by remember(active?.id) { mutableStateOf(status?.pushEnabled ?: false) }
+
+    LaunchedEffect(active?.id, status?.alertUpperF, status?.alertLowerF, status?.pushEnabled) {
+        if (!alertEdited && status != null) {
+            status.alertUpperF?.let { alertUpper = it.toString() }
+            status.alertLowerF?.let { alertLower = it.toString() }
+            alertPush = status.pushEnabled
+        }
+    }
 
     Column(
         modifier = modifier
@@ -215,8 +227,11 @@ fun SettingsAndToolsScreen(
                     fontWeight = FontWeight.SemiBold,
                 )
 
+                var deadbandDraft by remember(prefs.autoModeDeadbandF) {
+                    mutableFloatStateOf(prefs.autoModeDeadbandF.toFloat())
+                }
                 Text(
-                    "Auto-Mode Heat/Cool Deadband: ${prefs.autoModeDeadbandF}°F",
+                    "Auto-Mode Heat/Cool Deadband: ${deadbandDraft.roundToInt()}°F",
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.SemiBold,
                 )
@@ -226,8 +241,14 @@ fun SettingsAndToolsScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Slider(
-                    value = prefs.autoModeDeadbandF.toFloat(),
-                    onValueChange = { viewModel.setAutoModeDeadband(it.roundToInt()) },
+                    value = deadbandDraft,
+                    onValueChange = { deadbandDraft = it },
+                    onValueChangeFinished = {
+                        val next = deadbandDraft.roundToInt()
+                        if (next != prefs.autoModeDeadbandF) {
+                            viewModel.setAutoModeDeadband(next)
+                        }
+                    },
                     valueRange = 2f..8f,
                     steps = 5,
                 )
@@ -255,34 +276,58 @@ fun SettingsAndToolsScreen(
                         )
 
                         if (cutCfg.enabled) {
+                            var cutoffDraft by remember(active.id, zId, cutCfg.cutoffTempF) {
+                                mutableFloatStateOf(cutCfg.cutoffTempF.toFloat())
+                            }
+                            var hystDraft by remember(active.id, zId, cutCfg.hysteresisF) {
+                                mutableFloatStateOf(cutCfg.hysteresisF.toFloat())
+                            }
+                            var dwellDraft by remember(active.id, zId, cutCfg.minDwellMinutes) {
+                                mutableFloatStateOf(cutCfg.minDwellMinutes.toFloat())
+                            }
+                            val cutoffPreview = cutoffDraft.roundToInt()
+                            val hystPreview = hystDraft.roundToInt()
+                            val dwellPreview = dwellDraft.roundToInt()
                             Text(
-                                "Cutoff: ${cutCfg.cutoffTempF}°F  ·  Return Hysteresis: +${cutCfg.hysteresisF}°F (back to Heat Pump ≥ ${cutCfg.cutoffTempF + cutCfg.hysteresisF}°F)",
+                                "Cutoff: $cutoffPreview°F  ·  Return Hysteresis: +$hystPreview°F (back to Heat Pump ≥ ${cutoffPreview + hystPreview}°F)",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = BleEmerald,
                             )
-                            Text("Cutoff Temperature (${cutCfg.cutoffTempF}°F)", style = MaterialTheme.typography.labelSmall)
+                            Text("Cutoff Temperature ($cutoffPreview°F)", style = MaterialTheme.typography.labelSmall)
                             Slider(
-                                value = cutCfg.cutoffTempF.toFloat(),
-                                onValueChange = { v ->
-                                    viewModel.updateZoneAutoHeatCutoff(zId) { it.copy(cutoffTempF = v.roundToInt()) }
+                                value = cutoffDraft,
+                                onValueChange = { cutoffDraft = it },
+                                onValueChangeFinished = {
+                                    val next = cutoffDraft.roundToInt()
+                                    if (next != cutCfg.cutoffTempF) {
+                                        viewModel.updateZoneAutoHeatCutoff(zId) { it.copy(cutoffTempF = next) }
+                                    }
                                 },
                                 valueRange = 20f..60f,
                                 steps = 39,
                             )
-                            Text("Switch-Back Hysteresis (+${cutCfg.hysteresisF}°F)", style = MaterialTheme.typography.labelSmall)
+                            Text("Switch-Back Hysteresis (+$hystPreview°F)", style = MaterialTheme.typography.labelSmall)
                             Slider(
-                                value = cutCfg.hysteresisF.toFloat(),
-                                onValueChange = { v ->
-                                    viewModel.updateZoneAutoHeatCutoff(zId) { it.copy(hysteresisF = v.roundToInt()) }
+                                value = hystDraft,
+                                onValueChange = { hystDraft = it },
+                                onValueChangeFinished = {
+                                    val next = hystDraft.roundToInt()
+                                    if (next != cutCfg.hysteresisF) {
+                                        viewModel.updateZoneAutoHeatCutoff(zId) { it.copy(hysteresisF = next) }
+                                    }
                                 },
                                 valueRange = 1f..8f,
                                 steps = 6,
                             )
-                            Text("Minimum Dwell Between Switches (${cutCfg.minDwellMinutes} min)", style = MaterialTheme.typography.labelSmall)
+                            Text("Minimum Dwell Between Switches ($dwellPreview min)", style = MaterialTheme.typography.labelSmall)
                             Slider(
-                                value = cutCfg.minDwellMinutes.toFloat(),
-                                onValueChange = { v ->
-                                    viewModel.updateZoneAutoHeatCutoff(zId) { it.copy(minDwellMinutes = v.roundToInt()) }
+                                value = dwellDraft,
+                                onValueChange = { dwellDraft = it },
+                                onValueChangeFinished = {
+                                    val next = dwellDraft.roundToInt()
+                                    if (next != cutCfg.minDwellMinutes) {
+                                        viewModel.updateZoneAutoHeatCutoff(zId) { it.copy(minDwellMinutes = next) }
+                                    }
                                 },
                                 valueRange = 5f..60f,
                                 steps = 10,
@@ -317,20 +362,40 @@ fun SettingsAndToolsScreen(
                     onCheckedChange = { req -> viewModel.updateOatAirflowConfig { it.copy(requireAirflowForWallOat = req) } },
                 )
                 if (oatCfg.requireAirflowForWallOat) {
+                    var minAirflowDraft by remember(oatCfg.minAirflowSeconds) {
+                        mutableFloatStateOf(oatCfg.minAirflowSeconds.toFloat())
+                    }
+                    var freshnessTtlDraft by remember(oatCfg.freshnessTtlMinutes) {
+                        mutableFloatStateOf(oatCfg.freshnessTtlMinutes.toFloat())
+                    }
+                    val airflowPreview = (minAirflowDraft / 15f).roundToInt() * 15
+                    val ttlPreview = (freshnessTtlDraft / 5f).roundToInt() * 5
                     Text(
-                        "Airflow Qualify: ${oatCfg.minAirflowSeconds}s  ·  Reading Freshness TTL: ${oatCfg.freshnessTtlMinutes}m",
+                        "Airflow Qualify: ${airflowPreview}s  ·  Reading Freshness TTL: ${ttlPreview}m",
                         style = MaterialTheme.typography.labelSmall,
                         color = BleEmerald,
                     )
                     Slider(
-                        value = oatCfg.minAirflowSeconds.toFloat(),
-                        onValueChange = { v -> viewModel.updateOatAirflowConfig { it.copy(minAirflowSeconds = (v / 15f).roundToInt() * 15) } },
+                        value = minAirflowDraft,
+                        onValueChange = { minAirflowDraft = it },
+                        onValueChangeFinished = {
+                            val next = (minAirflowDraft / 15f).roundToInt() * 15
+                            if (next != oatCfg.minAirflowSeconds) {
+                                viewModel.updateOatAirflowConfig { it.copy(minAirflowSeconds = next) }
+                            }
+                        },
                         valueRange = 15f..120f,
                         steps = 6,
                     )
                     Slider(
-                        value = oatCfg.freshnessTtlMinutes.toFloat(),
-                        onValueChange = { v -> viewModel.updateOatAirflowConfig { it.copy(freshnessTtlMinutes = (v / 5f).roundToInt() * 5) } },
+                        value = freshnessTtlDraft,
+                        onValueChange = { freshnessTtlDraft = it },
+                        onValueChangeFinished = {
+                            val next = (freshnessTtlDraft / 5f).roundToInt() * 5
+                            if (next != oatCfg.freshnessTtlMinutes) {
+                                viewModel.updateOatAirflowConfig { it.copy(freshnessTtlMinutes = next) }
+                            }
+                        },
                         valueRange = 5f..60f,
                         steps = 10,
                     )
@@ -342,13 +407,23 @@ fun SettingsAndToolsScreen(
                     onCheckedChange = { auto -> viewModel.updateOatAirflowConfig { it.copy(autoFanSweepEnabled = auto) } },
                 )
                 if (oatCfg.autoFanSweepEnabled) {
+                    var sweepIntervalDraft by remember(oatCfg.autoSweepIntervalMinutes) {
+                        mutableFloatStateOf(oatCfg.autoSweepIntervalMinutes.toFloat())
+                    }
+                    val sweepIntervalPreview = (sweepIntervalDraft / 15f).roundToInt() * 15
                     Text(
-                        "Sweep Every ${oatCfg.autoSweepIntervalMinutes}m  ·  Duration ${oatCfg.sweepDurationSeconds}s",
+                        "Sweep Every ${sweepIntervalPreview}m  ·  Duration ${oatCfg.sweepDurationSeconds}s",
                         style = MaterialTheme.typography.labelSmall,
                     )
                     Slider(
-                        value = oatCfg.autoSweepIntervalMinutes.toFloat(),
-                        onValueChange = { v -> viewModel.updateOatAirflowConfig { it.copy(autoSweepIntervalMinutes = (v / 15f).roundToInt() * 15) } },
+                        value = sweepIntervalDraft,
+                        onValueChange = { sweepIntervalDraft = it },
+                        onValueChangeFinished = {
+                            val next = (sweepIntervalDraft / 15f).roundToInt() * 15
+                            if (next != oatCfg.autoSweepIntervalMinutes) {
+                                viewModel.updateOatAirflowConfig { it.copy(autoSweepIntervalMinutes = next) }
+                            }
+                        },
                         valueRange = 15f..120f,
                         steps = 6,
                     )
@@ -423,14 +498,21 @@ fun SettingsAndToolsScreen(
                 )
 
                 if (prefs.politeBleRelease) {
+                    var graceDraft by remember(prefs.politeReleaseGraceSeconds) {
+                        mutableFloatStateOf(prefs.politeReleaseGraceSeconds.toFloat())
+                    }
                     Text(
-                        "Background release delay: ${prefs.politeReleaseGraceSeconds}s",
+                        "Background release delay: ${graceDraft.roundToInt()}s",
                         style = MaterialTheme.typography.labelMedium,
                     )
                     Slider(
-                        value = prefs.politeReleaseGraceSeconds.toFloat(),
-                        onValueChange = { v ->
-                            viewModel.updatePreferences { it.copy(politeReleaseGraceSeconds = v.roundToInt()) }
+                        value = graceDraft,
+                        onValueChange = { graceDraft = it },
+                        onValueChangeFinished = {
+                            val next = graceDraft.roundToInt()
+                            if (next != prefs.politeReleaseGraceSeconds) {
+                                viewModel.updatePreferences { it.copy(politeReleaseGraceSeconds = next) }
+                            }
                         },
                         valueRange = 0f..60f,
                         steps = 11,
@@ -534,29 +616,43 @@ fun SettingsAndToolsScreen(
                             Text("Save")
                         }
                     }
+                    var handoffDraft by remember(mobCfg.handoffTimeoutSeconds) {
+                        mutableFloatStateOf(mobCfg.handoffTimeoutSeconds.toFloat())
+                    }
+                    val handoffPreview = ((handoffDraft / 5f).roundToInt() * 5).coerceIn(5, 60)
                     Text(
-                        "AFK Handoff Notification Timeout: ${mobCfg.handoffTimeoutSeconds}s",
+                        "AFK Handoff Notification Timeout: ${handoffPreview}s",
                         style = MaterialTheme.typography.labelSmall,
                         color = BleEmerald,
                     )
                     Slider(
-                        value = mobCfg.handoffTimeoutSeconds.toFloat(),
-                        onValueChange = { v ->
-                            val sec = ((v / 5f).roundToInt() * 5).coerceIn(5, 60)
-                            viewModel.updateMobConfig { it.copy(handoffTimeoutSeconds = sec) }
+                        value = handoffDraft,
+                        onValueChange = { handoffDraft = it },
+                        onValueChangeFinished = {
+                            val sec = ((handoffDraft / 5f).roundToInt() * 5).coerceIn(5, 60)
+                            if (sec != mobCfg.handoffTimeoutSeconds) {
+                                viewModel.updateMobConfig { it.copy(handoffTimeoutSeconds = sec) }
+                            }
                         },
                         valueRange = 5f..60f,
                         steps = 10,
                     )
+                    var leaseDraft by remember(mobCfg.leaseTimeoutSeconds) {
+                        mutableFloatStateOf(mobCfg.leaseTimeoutSeconds.toFloat())
+                    }
+                    val leasePreview = ((leaseDraft / 5f).roundToInt() * 5).coerceIn(10, 60)
                     Text(
-                        "Stale Primary Lease Timeout: ${mobCfg.leaseTimeoutSeconds}s",
+                        "Stale Primary Lease Timeout: ${leasePreview}s",
                         style = MaterialTheme.typography.labelSmall,
                     )
                     Slider(
-                        value = mobCfg.leaseTimeoutSeconds.toFloat(),
-                        onValueChange = { v ->
-                            val sec = ((v / 5f).roundToInt() * 5).coerceIn(10, 60)
-                            viewModel.updateMobConfig { it.copy(leaseTimeoutSeconds = sec) }
+                        value = leaseDraft,
+                        onValueChange = { leaseDraft = it },
+                        onValueChangeFinished = {
+                            val sec = ((leaseDraft / 5f).roundToInt() * 5).coerceIn(10, 60)
+                            if (sec != mobCfg.leaseTimeoutSeconds) {
+                                viewModel.updateMobConfig { it.copy(leaseTimeoutSeconds = sec) }
+                            }
                         },
                         valueRange = 10f..60f,
                         steps = 9,
@@ -594,19 +690,28 @@ fun SettingsAndToolsScreen(
                     title = "Micro-Air Push Alerts",
                     subtitle = "Alert when RV exceeds high/low limits",
                     checked = alertPush,
-                    onCheckedChange = { alertPush = it },
+                    onCheckedChange = {
+                        alertEdited = true
+                        alertPush = it
+                    },
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedTextField(
                         value = alertLower,
-                        onValueChange = { alertLower = it.filter(Char::isDigit) },
+                        onValueChange = {
+                            alertEdited = true
+                            alertLower = it.filter(Char::isDigit)
+                        },
                         label = { Text("Low Limit (°F)") },
                         singleLine = true,
                         modifier = Modifier.weight(1f),
                     )
                     OutlinedTextField(
                         value = alertUpper,
-                        onValueChange = { alertUpper = it.filter(Char::isDigit) },
+                        onValueChange = {
+                            alertEdited = true
+                            alertUpper = it.filter(Char::isDigit)
+                        },
                         label = { Text("High Limit (°F)") },
                         singleLine = true,
                         modifier = Modifier.weight(1f),
@@ -649,6 +754,7 @@ fun SettingsAndToolsScreen(
                     dayLabels.forEachIndexed { idx, label ->
                         FilterChip(
                             selected = selectedDay == idx,
+                            enabled = !state.scheduleBusy,
                             onClick = {
                                 selectedDay = idx
                                 viewModel.loadSchedule(idx)
@@ -697,6 +803,7 @@ fun SettingsAndToolsScreen(
                                 )
                                 Switch(
                                     checked = ev.enabled,
+                                    enabled = !state.scheduleBusy,
                                     onCheckedChange = { enabled ->
                                         val updated = day.events.toMutableList()
                                         updated[i] = ev.copy(enabled = enabled)
@@ -830,7 +937,10 @@ fun SettingsAndToolsScreen(
 
     if (showPasscodeDialog) {
         AlertDialog(
-            onDismissRequest = { showPasscodeDialog = false },
+            onDismissRequest = {
+                passcodeDraft = ""
+                showPasscodeDialog = false
+            },
             title = { Text("Update BLE Passcode") },
             text = {
                 OutlinedTextField(
@@ -849,7 +959,10 @@ fun SettingsAndToolsScreen(
                 }) { Text("Save") }
             },
             dismissButton = {
-                TextButton(onClick = { showPasscodeDialog = false }) { Text("Cancel") }
+                TextButton(onClick = {
+                    passcodeDraft = ""
+                    showPasscodeDialog = false
+                }) { Text("Cancel") }
             },
         )
     }

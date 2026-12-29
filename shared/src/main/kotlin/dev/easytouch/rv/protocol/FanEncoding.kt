@@ -48,7 +48,7 @@ object FanEncoding {
     fun fanChangeKeyForMode(modeNum: Int, modelPrefix: String = ""): String? = when (modeNum) {
         1 -> "fanOnly"
         2 -> "coolFan"
-        3, 4 -> "gasFan"
+        3, 4, 13 -> "gasFan"
         5, 7, 12 -> "eleFan"
         8, 9, 10, 11 -> "autoFan"
         else -> null // Off (0), Dry (6), Zone Off (16) have no fan key
@@ -57,7 +57,7 @@ object FanEncoding {
     fun fanStatusValueForMode(zone: ZoneStatus, modelPrefix: String = ""): Int? = when (zone.modeNum) {
         1 -> zone.fanOnlyRaw
         2 -> zone.coolFanRaw
-        3, 4 -> zone.gasFanRaw
+        3, 4, 13 -> zone.gasFanRaw
         5, 7, 12 -> zone.eleFanRaw
         8, 9, 10, 11 -> zone.autoFanRaw
         else -> null
@@ -66,7 +66,7 @@ object FanEncoding {
     /**
      * Builds the Change map for a fan selection in [modeNum].
      *
-     * On EasyTouch 350 / Dometic CCC2, Auto Furnace (mode 11) reads `autoFan` for display/cooling
+     * On EasyTouch 350 / Dometic CCC2, Auto / Auto Furnace (modes 8, 11) read `autoFan` for display/cooling
      * while the heating half can rely on `gasFan` (and similarly Auto Heat Pump / Heat Strip modes
      * 9–10 pair with `eleFan`). Syncing the matching secondary heat-fan register whenever the chosen
      * speed is permitted by its `FA` capability prevents out-of-sync cycled fan behavior.
@@ -81,6 +81,18 @@ object FanEncoding {
         val sanitized = sanitizeForWrite(rawValue)
         val changes = linkedMapOf<String, Any>(primaryKey to sanitized)
         when (modeNum) {
+            EasyTouchMode.AUTO.code -> {
+                val heatMode = when {
+                    EasyTouchMode.GAS_HEAT_AQUA.code in zoneConfig.availableModes -> EasyTouchMode.GAS_HEAT_AQUA.code
+                    EasyTouchMode.FURNACE.code in zoneConfig.availableModes -> EasyTouchMode.FURNACE.code
+                    EasyTouchMode.GAS_HEAT.code in zoneConfig.availableModes -> EasyTouchMode.GAS_HEAT.code
+                    else -> EasyTouchMode.GAS_HEAT_AQUA.code
+                }
+                val gasFa = zoneConfig.faForMode(heatMode, modelPrefix)
+                if (availableOptions(gasFa).any { it.rawValue == sanitized }) {
+                    changes["gasFan"] = sanitized
+                }
+            }
             EasyTouchMode.AUTO_FURNACE.code -> {
                 val gasFa = zoneConfig.faForMode(EasyTouchMode.FURNACE.code, modelPrefix)
                 if (availableOptions(gasFa).any { it.rawValue == sanitized }) {

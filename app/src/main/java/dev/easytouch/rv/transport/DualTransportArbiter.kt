@@ -1,5 +1,7 @@
 package dev.easytouch.rv.transport
 
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.ProcessLifecycleOwner
 import dev.easytouch.rv.ble.BleConnectionState
 import dev.easytouch.rv.ble.BleThermostatTransport
 import dev.easytouch.rv.cloud.CloudConnectionState
@@ -17,12 +19,13 @@ import dev.easytouch.rv.mob.MobSnapshot
 import dev.easytouch.rv.protocol.EasyTouchCodec
 import dev.easytouch.rv.protocol.EasyTouchConstants
 import dev.easytouch.rv.protocol.ExtraData
+import dev.easytouch.rv.protocol.HvacActiveState
+import dev.easytouch.rv.protocol.ModeCategory
 import dev.easytouch.rv.protocol.ScheduleDay
 import dev.easytouch.rv.protocol.ScheduleEvent
 import dev.easytouch.rv.protocol.ThermostatStatus
 import dev.easytouch.rv.protocol.ZoneConfig
 import dev.easytouch.rv.sensors.BtEnvSensorScanner
-import dev.easytouch.rv.sensors.BtSensorReading
 import dev.easytouch.rv.sensors.ClimateAlert
 import dev.easytouch.rv.sensors.ClimateAlertNotifier
 import dev.easytouch.rv.sensors.OatAirflowTracker
@@ -36,6 +39,8 @@ import dev.easytouch.rv.sensors.ZoneDriftMonitor
 import dev.easytouch.rv.sensors.ZoneOatSnapshot
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -43,6 +48,11 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 enum class ActiveRoute(val label: String) {
     NONE("Disconnected"),
@@ -128,50 +138,78 @@ class DualTransportArbiter(
     private val _mobBanner = MutableStateFlow<String?>(null)
     val mobBanner: StateFlow<String?> = _mobBanner.asStateFlow()
 
+    // Lifecycle, evaluation, MOB, and timer synchronization primitives
+    private val lifecycleMutex = Mutex()
+    private val evalMutex = Mutex()
+    private val mobActionLock = Any()
+    private val timerLock = Any()
+    private val supervisorGeneration = AtomicLong(0L)
+    private val dismissedAlertTimestamps = ConcurrentHashMap<String, Long>()
+
+    @Volatile private var activeDeviceId: String? = repository.activeThermostat()?.id
+    @Volatile private var lastSupervisorDeviceId: String? = null
+    @Volatile private var connectedBleMac: String? = null
+    @Volatile private var connectedCloudTopic: String? = null
+    @Volatile private var supervisorStarting: Boolean = false
+    @Volatile private var pausedInBackground: Boolean = false
+
     private var supervisorJob: Job? = null
     private var backgroundGraceJob: Job? = null
     private var sweepTimerJob: Job? = null
     private var mobTickJob: Job? = null
-    @Volatile private var isForeground: Boolean = true
+    private var postWriteRefreshJob: Job? = null
+
+    // Query actual ProcessLifecycleOwner state so headless cold-starts (Widget / Tile / Broadcast)
+    // do not falsely start background BLE scanning & 1s MOB ticks with isForeground=true.
+    @Volatile
+    private var isForeground: Boolean = runCatching {
+        ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+    }.getOrDefault(false)
 
     val coalescer = CommandCoalescer(
         scope = scope,
         onDispatch = { zoneId, _, json ->
+            val route = effectiveRoute()
             val ok = sendRawChange(json)
             if (ok) {
-                logger.i(LogCategory.ARBITER, "Applied Change for zone $zoneId via ${_transportSnapshot.value.activeRoute}")
-                delay(1_400)
-                refreshNow(forceBypassSettle = true)
+                logger.i(LogCategory.ARBITER, "Applied Change for zone $zoneId via $route")
             } else {
                 logger.w(LogCategory.ARBITER, "Change failed for zone $zoneId; refreshing actual state")
-                refreshNow(forceBypassSettle = true)
             }
+            // Schedule post-write refresh in a separate tracked job outside coalescer's dispatch
+            // so rapid follow-up taps never cancel the write or stall/cancel the refresh.
+            schedulePostWriteRefresh(delayMs = if (ok) 1_400L else 250L)
             ok
         },
     )
 
     init {
         bleTransport.onAdaptiveNoResponseDetected = { mac ->
-            val active = repository.activeThermostat()
-            if (active != null && active.bleMac.equals(mac, ignoreCase = true)) {
-                repository.updateThermostat(active.id) { it.copy(preferNoResponseWrite = true) }
+            scope.launch {
+                val active = repository.activeThermostat()
+                if (active != null && active.bleMac.equals(mac, ignoreCase = true)) {
+                    repository.updateThermostat(active.id) { it.copy(preferNoResponseWrite = true) }
+                }
             }
         }
         cloudTransport.onAsyncStatusReceived = { incoming ->
-            acceptIncomingStatus(incoming)
+            val expectedId = activeDeviceId
+            scope.launch {
+                acceptIncomingStatus(incoming, expectedDeviceId = expectedId)
+            }
         }
         envSensorScanner?.onMobBeaconReceived = { frame, rssi ->
-            handleMobActions(mobCoordinator.onBeaconReceived(frame, rssi))
+            runMobTransition { mobCoordinator.onBeaconReceived(frame, rssi) }
         }
         scope.launch {
-            bleTransport.state.collect { bleState ->
-                updateSnapshotFromStates(bleState = bleState)
+            bleTransport.state.collect {
+                updateSnapshotFromStates()
                 refreshMobContext()
             }
         }
         scope.launch {
-            cloudTransport.state.collect { cloudState ->
-                updateSnapshotFromStates(cloudState = cloudState)
+            cloudTransport.state.collect {
+                updateSnapshotFromStates()
             }
         }
         refreshMobContext()
@@ -179,12 +217,49 @@ class DualTransportArbiter(
 
     fun isBleConnectedPrimary(): Boolean = bleTransport.state.value.isConnected
 
-    fun isSupervisorRunning(): Boolean = supervisorJob?.isActive == true
+    fun isSupervisorRunning(): Boolean = (supervisorJob?.isActive == true) || supervisorStarting
+
+    fun hasActiveConnection(): Boolean =
+        bleTransport.state.value.isConnected || cloudTransport.state.value is CloudConnectionState.Connected
+
+    /**
+     * Reacts immediately to Android system Bluetooth OFF/ON changes:
+     * - When BT turns OFF while BLE is active, disconnects BLE right away so AUTO mode fails over
+     *   to Cloud MQTT immediately instead of stalling for missed poll timeouts.
+     * - When BT turns ON while foregrounded, retries MOB advertising and restarts the supervisor
+     *   if currently disconnected or stuck in `BluetoothOff`.
+     */
+    fun onBluetoothStateChanged() {
+        refreshMobContext()
+        scope.launch {
+            val btOn = bleTransport.isBluetoothEnabled()
+            if (!btOn) {
+                lifecycleMutex.withLock {
+                    if (bleTransport.state.value.isConnected || bleTransport.state.value is BleConnectionState.Connecting) {
+                        bleTransport.disconnect("Bluetooth turned off")
+                        connectedBleMac = null
+                    }
+                    updateSnapshotFromStates()
+                }
+            } else {
+                mobAdvertiser?.retryPendingIfPermitted()
+                val shouldKick = isForeground &&
+                    !pausedInBackground &&
+                    repository.activeThermostat() != null &&
+                    (!isSupervisorRunning() || bleTransport.state.value is BleConnectionState.BluetoothOff || !bleTransport.state.value.isConnected)
+                if (shouldKick && repository.preferences.value.transportPreference != TransportPreference.CLOUD_ONLY) {
+                    startForActiveThermostat()
+                } else {
+                    updateSnapshotFromStates()
+                }
+            }
+        }
+    }
 
     private fun effectiveRoute(): ActiveRoute = when {
         bleTransport.state.value.isConnected -> ActiveRoute.BLE
         cloudTransport.state.value is CloudConnectionState.Connected -> ActiveRoute.CLOUD
-        else -> _transportSnapshot.value.activeRoute
+        else -> ActiveRoute.NONE
     }
 
     fun consumeMobBanner() {
@@ -196,85 +271,148 @@ class DualTransportArbiter(
         val active = repository.activeThermostat()
         val key = active?.bleMac?.takeIf { it.isNotBlank() } ?: active?.serial.orEmpty()
         val anyVirtualActive = active?.zoneVirtualControl?.values?.any { it.enabled } == true
-        val actions = mobCoordinator.updateContext(
-            newConfig = prefs.mobConfig,
-            thermostatKey = key,
-            isBleConnected = bleTransport.state.value.isConnected,
-            isVirtualControlActive = anyVirtualActive,
-            isAppForeground = isForeground,
-        )
-        handleMobActions(actions)
-        if (prefs.mobConfig.enabled) {
+        val bleConnected = bleTransport.state.value.isConnected
+        runMobTransition {
+            mobCoordinator.updateContext(
+                newConfig = prefs.mobConfig,
+                thermostatKey = key,
+                isBleConnected = bleConnected,
+                isVirtualControlActive = anyVirtualActive,
+                isAppForeground = isForeground,
+            )
+        }
+        val allowBackgroundMob = isForeground || bleConnected
+        if (prefs.mobConfig.enabled && allowBackgroundMob) {
+            envSensorScanner?.setAssignedSensorMacs(prefs.assignedSensors.map { it.mac })
             envSensorScanner?.startListening(highDuty = false)
             ensureMobTickRunning()
         } else {
+            stopMobTick()
+        }
+    }
+
+    fun mobRequestPrimaryControl() {
+        runMobTransition { mobCoordinator.requestPrimaryControl() }
+        if (repository.preferences.value.mobConfig.enabled) {
+            ensureMobTickRunning()
+        }
+    }
+
+    fun mobCancelHandoffRequest() {
+        runMobTransition { mobCoordinator.cancelHandoffRequest() }
+    }
+
+    fun mobStayPrimary() {
+        runMobTransition { mobCoordinator.stayPrimary() }
+    }
+
+    fun mobYieldNow() {
+        runMobTransition { mobCoordinator.yieldNow(autoExpired = false) }
+    }
+
+    private fun ensureMobTickRunning() {
+        synchronized(timerLock) {
+            if (mobTickJob?.isActive == true) return
+            mobTickJob = scope.launch {
+                while (isActive && repository.preferences.value.mobConfig.enabled) {
+                    delay(1_000L)
+                    runMobTransition { mobCoordinator.tick() }
+                }
+            }
+        }
+    }
+
+    private fun stopMobTick() {
+        synchronized(timerLock) {
             mobTickJob?.cancel()
             mobTickJob = null
         }
     }
 
-    fun mobRequestPrimaryControl() {
-        handleMobActions(mobCoordinator.requestPrimaryControl())
-        ensureMobTickRunning()
-    }
-
-    fun mobCancelHandoffRequest() {
-        handleMobActions(mobCoordinator.cancelHandoffRequest())
-    }
-
-    fun mobStayPrimary() {
-        handleMobActions(mobCoordinator.stayPrimary())
-    }
-
-    fun mobYieldNow() {
-        handleMobActions(mobCoordinator.yieldNow(autoExpired = false))
-    }
-
-    private fun ensureMobTickRunning() {
-        if (mobTickJob?.isActive == true) return
-        mobTickJob = scope.launch {
-            while (isActive && repository.preferences.value.mobConfig.enabled) {
-                delay(1_000L)
-                handleMobActions(mobCoordinator.tick())
+    /**
+     * Executes a [MobCoordinator] transition and all immediate synchronous side effects
+     * (advertiser updates, notifications, snapshot/banner updates) atomically under
+     * [mobActionLock] so concurrent callers can never apply beacons or notifications out of order.
+     */
+    private fun runMobTransition(transition: () -> List<MobAction>) {
+        val asyncActions = mutableListOf<MobAction>()
+        synchronized(mobActionLock) {
+            val actions = transition()
+            _mobSnapshot.value = mobCoordinator.snapshot()
+            for (action in actions) {
+                when (action) {
+                    is MobAction.StartAdvertising -> mobAdvertiser?.startAdvertising(action.frame)
+                    MobAction.StopAdvertising -> mobAdvertiser?.stopAdvertising()
+                    is MobAction.NotifyIncomingChallenge -> {
+                        logger.i(
+                            LogCategory.ARBITER,
+                            "MOB handoff challenge from ${action.challenge.challengerName} (${action.challenge.timeoutSec}s)",
+                        )
+                        alertNotifier?.showMobHandoffChallenge(action.challenge)
+                    }
+                    MobAction.DismissChallengeNotification -> alertNotifier?.cancelMobHandoffChallenge()
+                    is MobAction.Banner -> _mobBanner.value = action.message
+                    is MobAction.ReleaseThermostatBle,
+                    is MobAction.AssumePrimaryBle -> asyncActions += action
+                }
             }
         }
-    }
-
-    private fun handleMobActions(actions: List<MobAction>) {
-        _mobSnapshot.value = mobCoordinator.snapshot()
-        for (action in actions) {
+        for (action in asyncActions) {
             when (action) {
-                is MobAction.StartAdvertising -> mobAdvertiser?.startAdvertising(action.frame)
-                MobAction.StopAdvertising -> mobAdvertiser?.stopAdvertising()
-                is MobAction.NotifyIncomingChallenge -> {
-                    logger.i(LogCategory.ARBITER, "MOB handoff challenge from ${action.challenge.challengerName} (${action.challenge.timeoutSec}s)")
-                    alertNotifier?.showMobHandoffChallenge(action.challenge)
-                }
-                MobAction.DismissChallengeNotification -> alertNotifier?.cancelMobHandoffChallenge()
-                is MobAction.ReleaseThermostatBle -> {
-                    logger.i(LogCategory.ARBITER, "MOB releasing thermostat BLE: ${action.reason}")
-                    scope.launch {
-                        supervisorJob?.cancel()
-                        supervisorJob = null
-                        restoreIdleVirtualZonesBeforeDisconnect()
-                        bleTransport.disconnect(action.reason)
-                        if (!isForeground && repository.preferences.value.assignedSensors.isEmpty()) {
-                            envSensorScanner?.stopListening()
-                        }
-                        setRoute(ActiveRoute.NONE)
-                        // Resume supervisor so Cloud fallback or post-yield Standby stays clean
-                        val dev = repository.activeThermostat()
-                        if (dev != null) {
-                            supervisorJob = scope.launch { runSupervisorLoop(dev.id) }
-                        }
-                    }
-                }
+                is MobAction.ReleaseThermostatBle -> handleMobReleaseBle(action.reason)
                 is MobAction.AssumePrimaryBle -> {
                     logger.i(LogCategory.ARBITER, "MOB assuming Primary BLE: ${action.reason}")
                     startForActiveThermostat()
                 }
-                is MobAction.Banner -> _mobBanner.value = action.message
+                else -> Unit
             }
+        }
+    }
+
+    private fun handleMobReleaseBle(reason: String) {
+        logger.i(LogCategory.ARBITER, "MOB releasing thermostat BLE: $reason")
+        val gen = supervisorGeneration.incrementAndGet()
+        scope.launch {
+            lifecycleMutex.withLock {
+                if (supervisorGeneration.get() != gen) return@withLock
+                val prevJob = supervisorJob
+                supervisorJob = null
+                supervisorStarting = false
+                prevJob?.cancelAndJoin()
+
+                cancelSweepAndRestoreBeforeDisconnect()
+                restoreIdleVirtualZonesBeforeDisconnect()
+                withTimeoutOrNull(2_500L) { coalescer.flushNow() }
+                coalescer.cancelAll()
+                cancelPostWriteRefresh()
+
+                bleTransport.disconnect(reason)
+                connectedBleMac = null
+                val prefs = repository.preferences.value
+                if (!isForeground && prefs.assignedSensors.isEmpty() && !prefs.mobConfig.enabled) {
+                    envSensorScanner?.stopListening()
+                }
+                updateSnapshotFromStates()
+
+                // Resume supervisor cleanly only if still allowed & not superseded
+                val dev = repository.activeThermostat()
+                val allowResume = isForeground || !prefs.politeBleRelease
+                if (allowResume && dev != null && !pausedInBackground && supervisorGeneration.get() == gen) {
+                    supervisorJob = scope.launch { runSupervisorLoop(dev.id) }
+                }
+            }
+            refreshMobContext()
+        }
+    }
+
+    private suspend fun cancelSweepAndRestoreBeforeDisconnect() {
+        cancelSweepTimer()
+        val restore = evalMutex.withLock {
+            oatSweepCoordinator.cancelActive()
+        }
+        if (restore != null && effectiveRoute() != ActiveRoute.NONE) {
+            logger.i(LogCategory.ARBITER, "Restoring prior mode on Z${restore.zoneId + 1} before disconnect (canceled active OAT sweep)")
+            sendRawChange(EasyTouchCodec.buildChange(restore.zoneId, restore.changes))
         }
     }
 
@@ -286,52 +424,152 @@ class DualTransportArbiter(
             val vCfg = activeDev.virtualControlFor(zId)
             if (!vCfg.enabled) continue
             val state = z.activeState(curStatus.systemPower)
-            val isRunningCycle = state == dev.easytouch.rv.protocol.HvacActiveState.HEATING ||
-                state == dev.easytouch.rv.protocol.HvacActiveState.COOLING
-            if (isRunningCycle) continue
+            val isRunningCycle = state == HvacActiveState.HEATING || state == HvacActiveState.COOLING
+            if (isRunningCycle) {
+                logger.i(
+                    LogCategory.ARBITER,
+                    "Z${zId + 1} actively $state; leaving current wall SP intact on release to avoid short-cycling",
+                )
+                continue
+            }
             val restore = virtualZoneController.buildRestoreTargetChanges(z, vCfg)
             if (restore.isNotEmpty()) {
+                logger.i(LogCategory.ARBITER, "Restoring true target $restore on idle Z${zId + 1} before release")
                 sendRawChange(EasyTouchCodec.buildChange(zId, restore))
             }
         }
     }
 
     fun startForActiveThermostat() {
-        val device = repository.activeThermostat()
-        _liveStatus.value = device?.lastStatus
-        _zoneConfigs.value = device?.cachedConfigs.orEmpty()
-        _extraData.value = null
-        _extraDataByZone.value = emptyMap()
-        _autoHeatDecisions.value = emptyMap()
-        _virtualSnapshots.value = emptyMap()
-        _activeAlerts.value = emptyList()
-        cycleTracker.reset()
-        virtualZoneController.reset()
-        driftMonitor.reset()
-        coalescer.cancelAll()
+        val gen = supervisorGeneration.incrementAndGet()
+        pausedInBackground = false
+        cancelBackgroundGraceJob()
 
-        supervisorJob?.cancel()
+        val device = repository.activeThermostat()
+        val prevDeviceId = activeDeviceId
+        val deviceChanged = device?.id != prevDeviceId
+        activeDeviceId = device?.id
+
+        if (deviceChanged || device == null) {
+            _liveStatus.value = device?.lastStatus
+            _zoneConfigs.value = device?.cachedConfigs.orEmpty()
+            _extraData.value = null
+            _extraDataByZone.value = emptyMap()
+            _autoHeatDecisions.value = emptyMap()
+            _virtualSnapshots.value = emptyMap()
+            _activeAlerts.value = emptyList()
+            _zoneOatSnapshots.value = emptyMap()
+            _resolvedOutdoorByZone.value = emptyMap()
+            dismissedAlertTimestamps.clear()
+            cycleTracker.reset()
+            virtualZoneController.reset()
+            driftMonitor.reset()
+            autoHeatController.reset()
+            oatTracker.reset()
+            oatSweepCoordinator.reset()
+            cancelSweepTimer()
+        }
+        coalescer.cancelAll()
+        cancelPostWriteRefresh()
+
         if (device == null) {
+            supervisorStarting = false
             _transportSnapshot.value = TransportSnapshot(
                 statusLine = "No thermostat configured",
                 detailHint = "Scan over Bluetooth or sign in to Micro-Air Cloud to begin.",
             )
-            return
+        } else {
+            supervisorStarting = true
         }
 
-        supervisorJob = scope.launch {
-            runSupervisorLoop(device.id)
+        scope.launch {
+            try {
+                lifecycleMutex.withLock {
+                    if (supervisorGeneration.get() != gen) return@withLock
+
+                    // Always cancel & join prior supervisor loop before mutating transports
+                    val prevJob = supervisorJob
+                    supervisorJob = null
+                    prevJob?.cancelAndJoin()
+
+                    if (supervisorGeneration.get() != gen) return@withLock
+
+                    val curDevice = repository.activeThermostat()
+                    val prefs = repository.preferences.value
+                    val pref = prefs.transportPreference
+
+                    if (curDevice == null) {
+                        cancelSweepTimer()
+                        oatSweepCoordinator.reset()
+                        coalescer.cancelAll()
+                        bleTransport.disconnect("no active thermostat")
+                        cloudTransport.disconnect()
+                        activeDeviceId = null
+                        lastSupervisorDeviceId = null
+                        connectedBleMac = null
+                        connectedCloudTopic = null
+                        _transportSnapshot.value = TransportSnapshot(
+                            statusLine = "No thermostat configured",
+                            detailHint = "Scan over Bluetooth or sign in to Micro-Air Cloud to begin.",
+                        )
+                        return@withLock
+                    }
+
+                    activeDeviceId = curDevice.id
+                    val sessionDeviceChanged = deviceChanged ||
+                        (lastSupervisorDeviceId != null && lastSupervisorDeviceId != curDevice.id)
+                    val wantBle = !curDevice.bleMac.isNullOrBlank() && pref != TransportPreference.CLOUD_ONLY
+                    val wantCloud = !curDevice.cloudTopic.isNullOrBlank() && pref != TransportPreference.BLE_ONLY
+                    val bleMacChanged = connectedBleMac != null &&
+                        !connectedBleMac.equals(curDevice.bleMac, ignoreCase = true)
+                    val cloudTopicChanged = connectedCloudTopic != null &&
+                        connectedCloudTopic != curDevice.cloudTopic
+
+                    // Explicitly disconnect any transport disallowed by preference or belonging to a previous device!
+                    if (!wantBle || bleMacChanged || sessionDeviceChanged) {
+                        if (bleTransport.state.value.isConnected || bleMacChanged || !wantBle || sessionDeviceChanged) {
+                            bleTransport.disconnect(
+                                when {
+                                    !wantBle -> "transport preference $pref"
+                                    sessionDeviceChanged || bleMacChanged -> "switched thermostat"
+                                    else -> "reconnect"
+                                },
+                            )
+                            connectedBleMac = null
+                        }
+                    }
+                    if (!wantCloud || cloudTopicChanged || sessionDeviceChanged) {
+                        if (cloudTransport.state.value !is CloudConnectionState.Disconnected || cloudTopicChanged || !wantCloud || sessionDeviceChanged) {
+                            cloudTransport.disconnect()
+                            connectedCloudTopic = null
+                        }
+                    }
+
+                    if (supervisorGeneration.get() != gen) return@withLock
+
+                    lastSupervisorDeviceId = curDevice.id
+                    updateSnapshotFromStates()
+                    supervisorJob = scope.launch {
+                        runSupervisorLoop(curDevice.id)
+                    }
+                }
+            } finally {
+                if (supervisorGeneration.get() == gen) {
+                    supervisorStarting = false
+                }
+            }
+            refreshMobContext()
         }
     }
 
     fun onAppForeground() {
         isForeground = true
-        backgroundGraceJob?.cancel()
-        backgroundGraceJob = null
+        pausedInBackground = false
+        cancelBackgroundGraceJob()
         virtualZoneController.markWarmupStart()
         refreshMobContext()
         val device = repository.activeThermostat() ?: return
-        if (supervisorJob == null || supervisorJob?.isActive != true) {
+        if (!isSupervisorRunning()) {
             logger.i(LogCategory.ARBITER, "App foregrounded — resuming thermostat connection")
             startForActiveThermostat()
         }
@@ -343,106 +581,145 @@ class DualTransportArbiter(
         val prefs = repository.preferences.value
         if (!prefs.politeBleRelease) return
         val graceSec = prefs.politeReleaseGraceSeconds.coerceAtLeast(0)
-        backgroundGraceJob?.cancel()
-        backgroundGraceJob = scope.launch {
-            if (graceSec > 0) {
-                logger.d(LogCategory.ARBITER, "Backgrounded — releasing BLE slot in ${graceSec}s")
-                delay(graceSec * 1_000L)
-            }
-            if (!isForeground) {
-                // Before releasing BLE in the background, restore virtual BT offsets back to true
-                // targets ONLY for idle zones — never chop off an actively running Heating/Cooling
-                // cycle mid-burn (which causes short-cycling when the user briefly leaves the app!).
-                val activeDev = repository.activeThermostat()
-                val curStatus = _liveStatus.value
-                if (activeDev != null && curStatus != null && effectiveRoute() != ActiveRoute.NONE) {
-                    for ((zId, z) in curStatus.zones) {
-                        val vCfg = activeDev.virtualControlFor(zId)
-                        if (!vCfg.enabled) continue
-                        val state = z.activeState(curStatus.systemPower)
-                        val isRunningCycle = state == dev.easytouch.rv.protocol.HvacActiveState.HEATING ||
-                            state == dev.easytouch.rv.protocol.HvacActiveState.COOLING
-                        if (isRunningCycle) {
-                            logger.i(LogCategory.ARBITER, "Z${zId + 1} actively $state; leaving current wall SP intact on background release to avoid short-cycling")
-                            continue
-                        }
-                        val restore = virtualZoneController.buildRestoreTargetChanges(z, vCfg)
-                        if (restore.isNotEmpty()) {
-                            logger.i(LogCategory.ARBITER, "Restoring true target $restore on idle Z${zId + 1} before background BLE release")
-                            sendRawChange(EasyTouchCodec.buildChange(zId, restore))
-                        }
+        synchronized(timerLock) {
+            backgroundGraceJob?.cancel()
+            backgroundGraceJob = scope.launch {
+                if (graceSec > 0) {
+                    logger.d(LogCategory.ARBITER, "Backgrounded — releasing BLE slot in ${graceSec}s")
+                    delay(graceSec * 1_000L)
+                }
+                if (isForeground || !isActive) return@launch
+
+                val gen = supervisorGeneration.incrementAndGet()
+                lifecycleMutex.withLock {
+                    // Re-verify foreground + cancellation AFTER acquiring lifecycleMutex!
+                    if (isForeground || !currentCoroutineContext().isActive || supervisorGeneration.get() != gen) {
+                        return@withLock
                     }
-                }
-                logger.i(LogCategory.ARBITER, "Polite BLE release: closing BLE session while backgrounded")
-                supervisorJob?.cancel()
-                supervisorJob = null
-                bleTransport.disconnect("polite background release")
-                cloudTransport.disconnect()
-                mobAdvertiser?.stopAdvertising()
-                envSensorScanner?.stopListening()
-                _transportSnapshot.update {
-                    it.copy(
-                        activeRoute = ActiveRoute.NONE,
-                        statusLine = "Paused in background (BLE released)",
-                        isConnecting = false,
-                    )
+
+                    // 1. Cancel any active OAT fan sweep & restore prior mode so fan never stays stuck ON
+                    cancelSweepAndRestoreBeforeDisconnect()
+
+                    // 2. Restore virtual BT offsets back to true targets ONLY for idle zones
+                    restoreIdleVirtualZonesBeforeDisconnect()
+
+                    // 3. Flush queued user edits cleanly before releasing BLE/Cloud
+                    withTimeoutOrNull(3_000L) { coalescer.flushNow() }
+                    coalescer.cancelAll()
+                    cancelPostWriteRefresh()
+
+                    // Re-check foreground again in case user returned while flushing/restoring!
+                    if (isForeground || !currentCoroutineContext().isActive || supervisorGeneration.get() != gen) {
+                        return@withLock
+                    }
+
+                    logger.i(LogCategory.ARBITER, "Polite BLE release: closing BLE session while backgrounded")
+                    pausedInBackground = true
+                    supervisorStarting = false
+                    val prevJob = supervisorJob
+                    supervisorJob = null
+                    prevJob?.cancelAndJoin()
+                    bleTransport.disconnect("polite background release")
+                    cloudTransport.disconnect()
+                    connectedBleMac = null
+                    connectedCloudTopic = null
+                    mobAdvertiser?.stopAdvertising()
+                    envSensorScanner?.stopListening()
+                    updateSnapshotFromStates()
                 }
             }
+        }
+    }
+
+    private fun cancelBackgroundGraceJob() {
+        synchronized(timerLock) {
+            backgroundGraceJob?.cancel()
+            backgroundGraceJob = null
         }
     }
 
     fun enqueueChange(zoneId: Int, changes: Map<String, Any>, immediate: Boolean = false) {
         coalescer.enqueue(zoneId, changes, immediate)
         // Push immediate optimistic UI update
-        _liveStatus.value = coalescer.applyOptimisticOverlay(
-            repository.activeThermostat()?.lastStatus ?: _liveStatus.value,
-        )
+        val base = _liveStatus.value ?: repository.activeThermostat()?.lastStatus
+        _liveStatus.value = coalescer.applyOptimisticOverlay(base)
+    }
+
+    private fun schedulePostWriteRefresh(delayMs: Long) {
+        synchronized(timerLock) {
+            postWriteRefreshJob?.cancel()
+            postWriteRefreshJob = scope.launch {
+                if (delayMs > 0L) delay(delayMs)
+                refreshNow(forceBypassSettle = true)
+            }
+        }
+    }
+
+    private fun cancelPostWriteRefresh() {
+        synchronized(timerLock) {
+            postWriteRefreshJob?.cancel()
+            postWriteRefreshJob = null
+        }
     }
 
     suspend fun refreshNow(forceBypassSettle: Boolean = false) {
+        refreshNowInternal(forceBypassSettle)
+    }
+
+    private suspend fun refreshNowInternal(forceBypassSettle: Boolean): Boolean {
+        val expectedId = activeDeviceId
         val status = when (effectiveRoute()) {
             ActiveRoute.BLE -> bleTransport.fetchStatus()
             ActiveRoute.CLOUD -> cloudTransport.fetchStatus()
             ActiveRoute.NONE -> null
         }
         if (status != null) {
-            acceptIncomingStatus(status, bypassSettle = forceBypassSettle)
+            acceptIncomingStatus(status, expectedDeviceId = expectedId, bypassSettle = forceBypassSettle)
+            return true
         }
+        return false
     }
 
     suspend fun fetchExtraData(zoneId: Int): ExtraData? {
+        val reqDeviceId = activeDeviceId
         val data = when (effectiveRoute()) {
             ActiveRoute.BLE -> bleTransport.fetchExtraData(zoneId)
             ActiveRoute.CLOUD -> cloudTransport.fetchExtraData(zoneId)
             ActiveRoute.NONE -> null
         }
         if (data != null) {
+            if (reqDeviceId != null && activeDeviceId != reqDeviceId) {
+                return data
+            }
             _extraData.value = data
-            _extraDataByZone.value = _extraDataByZone.value + (zoneId to data)
-            val oatCfg = repository.preferences.value.oatAirflowConfig
-            _zoneOatSnapshots.value = oatTracker.recordExtraData(
-                extra = data,
-                config = oatCfg,
-                activeSweepZoneId = oatSweepCoordinator.activeZoneId,
-                activeSweepRemainingSec = oatSweepCoordinator.remainingSeconds(),
-            )
-            _liveStatus.value?.let { st -> updateResolvedOutdoor(st) }
+            _extraDataByZone.update { it + (zoneId to data) }
+            evalMutex.withLock {
+                if (reqDeviceId != null && activeDeviceId != reqDeviceId) return@withLock
+                val oatCfg = repository.preferences.value.oatAirflowConfig
+                _zoneOatSnapshots.value = oatTracker.recordExtraData(
+                    extra = data,
+                    config = oatCfg,
+                    activeSweepZoneId = oatSweepCoordinator.activeZoneId,
+                    activeSweepRemainingSec = oatSweepCoordinator.remainingSeconds(),
+                )
+                _liveStatus.value?.let { st -> updateResolvedOutdoorLocked(st) }
+            }
         }
         return data
     }
 
     suspend fun refreshAllRoofConfigs(): Map<Int, ZoneConfig> {
         val device = repository.activeThermostat() ?: return emptyMap()
+        val reqDeviceId = device.id
         val allZones = (0 until EasyTouchConstants.MAX_CONFIG_ZONES).toList()
         val fetched = when (effectiveRoute()) {
             ActiveRoute.BLE -> bleTransport.fetchZoneConfigs(allZones)
             ActiveRoute.CLOUD -> cloudTransport.fetchZoneConfigs(allZones)
             ActiveRoute.NONE -> emptyMap()
         }
-        if (fetched.isNotEmpty()) {
-            val merged = _zoneConfigs.value + fetched
-            _zoneConfigs.value = merged
-            repository.updateThermostat(device.id) { it.copy(cachedConfigs = merged) }
+        if (fetched.isNotEmpty() && activeDeviceId == reqDeviceId) {
+            _zoneConfigs.update { it + fetched }
+            repository.updateThermostat(reqDeviceId) { it.copy(cachedConfigs = it.cachedConfigs + fetched) }
             logger.i(LogCategory.ARBITER, "Refreshed roof unit configs for zones ${fetched.keys.sorted()}")
         }
         return fetched
@@ -495,11 +772,11 @@ class DualTransportArbiter(
         }
     }
 
-    private suspend fun runSupervisorLoop(deviceId: String) {
+    private suspend fun CoroutineScope.runSupervisorLoop(deviceId: String) {
         var bleBackoffMs = 1_500L
         var consecutiveMissed = 0
 
-        while (scope.isActive) {
+        while (isActive) {
             val device = repository.thermostats.value.firstOrNull { it.id == deviceId } ?: break
             val prefs = repository.preferences.value
             val cloudCreds = vault.getCloudCredentials()
@@ -509,6 +786,16 @@ class DualTransportArbiter(
                 cloudCreds.certPem.isNotBlank() &&
                 prefs.transportPreference != TransportPreference.BLE_ONLY
 
+            // Enforce preference cleanliness if toggled dynamically
+            if (!canBle && bleTransport.state.value.isConnected) {
+                bleTransport.disconnect("transport preference ${prefs.transportPreference}")
+                connectedBleMac = null
+            }
+            if (!canCloud && cloudTransport.state.value !is CloudConnectionState.Disconnected) {
+                cloudTransport.disconnect()
+                connectedCloudTopic = null
+            }
+
             // 1) Local-first BLE attempt (respecting MOB Mode primary lease!)
             val bleMac = device.bleMac
             if (mobCoordinator.shouldAutoRequestNow()) {
@@ -516,10 +803,11 @@ class DualTransportArbiter(
             }
             val deferToMobPrimary = mobCoordinator.shouldDeferBleToPrimary()
             if (deferToMobPrimary && !canCloud) {
-                setRoute(ActiveRoute.NONE)
+                updateSnapshotFromStates()
                 val snap = mobCoordinator.snapshot()
                 _transportSnapshot.update {
                     it.copy(
+                        activeRoute = ActiveRoute.NONE,
                         statusLine = snap.statusLine,
                         detailHint = "Tap Take Control to request handoff from active operator",
                         isConnecting = snap.role == dev.easytouch.rv.mob.MobRole.REQUESTING_HANDOFF,
@@ -542,45 +830,54 @@ class DualTransportArbiter(
                 )
 
                 if (connected) {
-                    setRoute(ActiveRoute.BLE)
+                    connectedBleMac = bleMac.uppercase()
+                    // Immediately tear down Cloud MQTT when BLE connects in AUTO mode (no dual-session leak!)
+                    if (cloudTransport.state.value !is CloudConnectionState.Disconnected) {
+                        logger.i(LogCategory.ARBITER, "BLE connected in AUTO mode — closing Cloud MQTT session")
+                        cloudTransport.disconnect()
+                        connectedCloudTopic = null
+                    }
+                    updateSnapshotFromStates()
                     consecutiveMissed = 0
                     val firstStatus = bleTransport.fetchStatus(syncClock = prefs.autoSyncClockOnConnect)
                     if (bleTransport.state.value is BleConnectionState.AuthFailed) {
-                        setRoute(ActiveRoute.NONE)
+                        updateSnapshotFromStates()
                         return
                     }
                     if (firstStatus != null) {
                         bleBackoffMs = 1_500L
-                        acceptIncomingStatus(firstStatus, bypassSettle = true)
+                        acceptIncomingStatus(firstStatus, expectedDeviceId = deviceId, bypassSettle = true)
                         ensureConfigsLoaded(device, viaBle = true, knownZones = firstStatus.sortedZoneIds)
                     }
 
                     // Active BLE polling loop
-                    while (scope.isActive && bleTransport.state.value.isConnected) {
+                    while (isActive && bleTransport.state.value.isConnected) {
                         val currentPref = repository.preferences.value.transportPreference
                         if (currentPref == TransportPreference.CLOUD_ONLY) {
                             bleTransport.disconnect("switched to Cloud-Only")
+                            connectedBleMac = null
                             break
                         }
                         delay(repository.preferences.value.blePollSeconds.coerceIn(3, 60) * 1_000L)
-                        if (!bleTransport.state.value.isConnected) break
+                        if (!isActive || !bleTransport.state.value.isConnected) break
                         val polled = bleTransport.fetchStatus()
                         if (polled != null) {
                             consecutiveMissed = 0
                             bleBackoffMs = 1_500L
-                            acceptIncomingStatus(polled)
+                            acceptIncomingStatus(polled, expectedDeviceId = deviceId)
                         } else {
                             consecutiveMissed++
                             logger.w(LogCategory.ARBITER, "BLE missed status ($consecutiveMissed/3)")
                             if (consecutiveMissed >= 3) {
                                 bleTransport.disconnect("3 consecutive unanswered status polls")
+                                connectedBleMac = null
                                 break
                             }
                         }
                     }
                 } else if (bleTransport.state.value is BleConnectionState.AuthFailed) {
                     // Halt auto-retry loop until user corrects passcode!
-                    setRoute(ActiveRoute.NONE)
+                    updateSnapshotFromStates()
                     return
                 } else if (
                     bleTransport.state.value is BleConnectionState.BusyByOtherClient &&
@@ -594,32 +891,41 @@ class DualTransportArbiter(
 
             // 2) Seamless Cloud MQTT fallback (or Cloud-Only mode)
             val cloudTopic = device.cloudTopic
-            if (canCloud && !cloudTopic.isNullOrBlank() && scope.isActive) {
+            if (canCloud && !cloudTopic.isNullOrBlank() && isActive) {
                 logger.i(LogCategory.ARBITER, "Routing via AWS IoT Cloud MQTT ($cloudTopic)")
-                val cloudOk = cloudTransport.connect(
-                    certPem = cloudCreds.certPem,
-                    keyPem = cloudCreds.keyPem,
-                    topic = cloudTopic,
-                    canonicalEmail = cloudCreds.canonicalEmail,
-                    knownModelPrefix = device.modelPrefix,
-                )
+                val alreadyConnectedSameTopic = cloudTransport.state.value is CloudConnectionState.Connected &&
+                    connectedCloudTopic == cloudTopic
+                val cloudOk = if (alreadyConnectedSameTopic) {
+                    true
+                } else {
+                    cloudTransport.connect(
+                        certPem = cloudCreds.certPem,
+                        keyPem = cloudCreds.keyPem,
+                        topic = cloudTopic,
+                        canonicalEmail = cloudCreds.canonicalEmail,
+                        knownModelPrefix = device.modelPrefix,
+                    )
+                }
                 if (cloudOk) {
-                    setRoute(ActiveRoute.CLOUD)
+                    connectedCloudTopic = cloudTopic
+                    updateSnapshotFromStates()
                     val firstStatus = cloudTransport.fetchStatus()
                     if (firstStatus != null) {
-                        acceptIncomingStatus(firstStatus, bypassSettle = true)
+                        acceptIncomingStatus(firstStatus, expectedDeviceId = deviceId, bypassSettle = true)
                         ensureConfigsLoaded(device, viaBle = false, knownZones = firstStatus.sortedZoneIds)
                     }
                     var cloudCycles = 0
-                    while (scope.isActive && cloudTransport.state.value is CloudConnectionState.Connected) {
+                    while (isActive && cloudTransport.state.value is CloudConnectionState.Connected) {
                         val currentPref = repository.preferences.value.transportPreference
                         if (currentPref == TransportPreference.BLE_ONLY) {
                             cloudTransport.disconnect()
+                            connectedCloudTopic = null
                             break
                         }
                         delay(repository.preferences.value.cloudPollSeconds.coerceIn(15, 300) * 1_000L)
+                        if (!isActive || cloudTransport.state.value !is CloudConnectionState.Connected) break
                         val polled = cloudTransport.fetchStatus()
-                        if (polled != null) acceptIncomingStatus(polled)
+                        if (polled != null) acceptIncomingStatus(polled, expectedDeviceId = deviceId)
                         cloudCycles++
                         // In AUTO mode, periodically re-check BLE every ~4 minutes in case user walked back into RV
                         if (canBle && currentPref == TransportPreference.AUTO && cloudCycles >= 8) {
@@ -631,7 +937,7 @@ class DualTransportArbiter(
                 }
             }
 
-            setRoute(ActiveRoute.NONE)
+            updateSnapshotFromStates()
             delay(bleBackoffMs)
             bleBackoffMs = (bleBackoffMs * 2).coerceAtMost(15_000L)
         }
@@ -642,9 +948,9 @@ class DualTransportArbiter(
         viaBle: Boolean,
         knownZones: List<Int>,
     ) {
-        val currentConfigs = _zoneConfigs.value
+        val reqDeviceId = device.id
         val targets = if (knownZones.isNotEmpty()) knownZones else (0 until EasyTouchConstants.MAX_CONFIG_ZONES).toList()
-        val missing = targets.filter { it !in currentConfigs }
+        val missing = targets.filter { it !in _zoneConfigs.value }
         if (missing.isEmpty()) return
 
         val fetched = if (viaBle) {
@@ -652,32 +958,51 @@ class DualTransportArbiter(
         } else {
             cloudTransport.fetchZoneConfigs(missing)
         }
-        if (fetched.isNotEmpty()) {
-            val merged = currentConfigs + fetched
-            _zoneConfigs.value = merged
-            repository.updateThermostat(device.id) { it.copy(cachedConfigs = merged) }
+        if (fetched.isNotEmpty() && activeDeviceId == reqDeviceId) {
+            _zoneConfigs.update { it + fetched }
+            repository.updateThermostat(reqDeviceId) { it.copy(cachedConfigs = it.cachedConfigs + fetched) }
             logger.i(LogCategory.ARBITER, "Loaded capabilities for zones ${fetched.keys.sorted()}")
         }
     }
 
-    private fun acceptIncomingStatus(status: ThermostatStatus, bypassSettle: Boolean = false) {
-        val device = repository.activeThermostat()
-        if (device != null) {
-            repository.updateThermostat(device.id) {
-                it.copy(
-                    serial = status.serial.ifBlank { it.serial },
-                    modelPrefix = status.modelPrefix.ifBlank { it.modelPrefix },
-                    lastStatus = status,
-                )
-            }
-            onStatusPublished(device, status)
+    private suspend fun acceptIncomingStatus(
+        status: ThermostatStatus,
+        expectedDeviceId: String? = null,
+        bypassSettle: Boolean = false,
+    ) = evalMutex.withLock {
+        val device = repository.activeThermostat() ?: return@withLock
+        if (expectedDeviceId != null && device.id != expectedDeviceId) {
+            logger.d(LogCategory.ARBITER, "Ignoring status for superseded thermostat $expectedDeviceId (active=${device.id})")
+            return@withLock
         }
+        if (device.serial.isNotBlank() && status.serial.isNotBlank() &&
+            !device.serial.equals(status.serial, ignoreCase = true)
+        ) {
+            logger.w(LogCategory.ARBITER, "Ignoring cross-device status serial=${status.serial} (active=${device.serial})")
+            return@withLock
+        }
+
+        // Suppress stale in-flight polls BEFORE persisting lastStatus or publishing to widgets!
         if (!bypassSettle && coalescer.shouldIgnoreStaleStatus()) {
             logger.d(LogCategory.ARBITER, "Suppressing in-flight poll during post-change settle window")
-            return
+            return@withLock
         }
-        _liveStatus.value = coalescer.applyOptimisticOverlay(status)
+
+        // Update _liveStatus BEFORE calling onStatusPublished so widgets/tiles observe the latest state!
+        val overlaid = coalescer.applyOptimisticOverlay(status)
+        _liveStatus.value = overlaid
         _transportSnapshot.update { it.copy(lastSyncedAtMs = status.receivedAtMs) }
+
+        // Debounced async IO persistence so frequent BLE/MQTT polls never block Main/Binder threads
+        repository.updateThermostatStatus(device.id) {
+            it.copy(
+                serial = status.serial.ifBlank { it.serial },
+                modelPrefix = status.modelPrefix.ifBlank { it.modelPrefix },
+                lastStatus = status,
+            )
+        }
+        onStatusPublished(device, overlaid ?: status)
+
         cycleTracker.record(status)
         val oatCfg = repository.preferences.value.oatAirflowConfig
         _zoneOatSnapshots.value = oatTracker.recordStatus(
@@ -686,43 +1011,53 @@ class DualTransportArbiter(
             activeSweepZoneId = oatSweepCoordinator.activeZoneId,
             activeSweepRemainingSec = oatSweepCoordinator.remainingSeconds(),
         )
-        if (device != null) {
-            tickOatSweep(device, status)
-            updateResolvedOutdoor(status)
-            evaluateBtSensorsAndAlerts(device, status)
-            evaluateAutoHeatCutoff(device, status)
-        }
+        tickOatSweepLocked(device, status)
+        updateResolvedOutdoorLocked(status)
+        evaluateBtSensorsAndAlertsLocked(device, status)
+        evaluateAutoHeatCutoffLocked(device, status)
     }
 
     fun requestOatFanSweep(zoneId: Int) {
         oatSweepCoordinator.requestSweep(zoneId)
-        val device = repository.activeThermostat() ?: return
-        val status = _liveStatus.value ?: return
-        tickOatSweep(device, status)
+        scope.launch {
+            evalMutex.withLock {
+                val device = repository.activeThermostat() ?: return@withLock
+                val status = _liveStatus.value ?: return@withLock
+                tickOatSweepLocked(device, status)
+            }
+        }
     }
 
     fun requestOatFanSweepAll() {
         val status = _liveStatus.value ?: return
         oatSweepCoordinator.requestSweepAll(status.sortedZoneIds)
-        val device = repository.activeThermostat() ?: return
-        tickOatSweep(device, status)
+        scope.launch {
+            evalMutex.withLock {
+                val device = repository.activeThermostat() ?: return@withLock
+                val curStatus = _liveStatus.value ?: return@withLock
+                tickOatSweepLocked(device, curStatus)
+            }
+        }
     }
 
     fun cancelOatFanSweep() {
-        sweepTimerJob?.cancel()
-        sweepTimerJob = null
-        val restore = oatSweepCoordinator.cancelActive()
-        if (restore != null) {
-            logger.i(LogCategory.ARBITER, "OAT fan sweep canceled on Z${restore.zoneId + 1}; restoring prior mode")
-            enqueueChange(restore.zoneId, restore.changes, immediate = true)
-        }
-        _liveStatus.value?.let { st ->
-            _zoneOatSnapshots.value = oatTracker.snapshots(repository.preferences.value.oatAirflowConfig)
-            updateResolvedOutdoor(st)
+        cancelSweepTimer()
+        scope.launch {
+            evalMutex.withLock {
+                val restore = oatSweepCoordinator.cancelActive()
+                if (restore != null) {
+                    logger.i(LogCategory.ARBITER, "OAT fan sweep canceled on Z${restore.zoneId + 1}; restoring prior mode")
+                    enqueueChange(restore.zoneId, restore.changes, immediate = true)
+                }
+                _liveStatus.value?.let { st ->
+                    _zoneOatSnapshots.value = oatTracker.snapshots(repository.preferences.value.oatAirflowConfig)
+                    updateResolvedOutdoorLocked(st)
+                }
+            }
         }
     }
 
-    private fun tickOatSweep(device: SavedThermostat, status: ThermostatStatus) {
+    private fun tickOatSweepLocked(device: SavedThermostat, status: ThermostatStatus) {
         if (effectiveRoute() == ActiveRoute.NONE) return
         val prefs = repository.preferences.value
         val hasBtExt = resolveBtExteriorTempF() != null
@@ -742,18 +1077,18 @@ class DualTransportArbiter(
                 ensureSweepCountdownRunning()
             }
             is OatSweepAction.RestoreAfterSweep -> {
-                logger.i(LogCategory.ARBITER, "Completed OAT fan sweep on Z${action.zoneId + 1} (captured ${action.capturedOatF}°F); restoring prior mode")
+                logger.i(
+                    LogCategory.ARBITER,
+                    "Completed OAT fan sweep on Z${action.zoneId + 1} (captured ${action.capturedOatF}°F); restoring prior mode",
+                )
                 enqueueChange(action.zoneId, action.changes, immediate = true)
-                // If additional zones were queued (Sweep All), schedule next tick shortly after restore
                 if (oatSweepCoordinator.activeZoneId == null) {
-                    sweepTimerJob?.cancel()
-                    sweepTimerJob = null
+                    cancelSweepTimer()
                 }
             }
             is OatSweepAction.AbortedByUser -> {
                 logger.i(LogCategory.ARBITER, "OAT fan sweep on Z${action.zoneId + 1} yielded to user mode change")
-                sweepTimerJob?.cancel()
-                sweepTimerJob = null
+                cancelSweepTimer()
             }
             is OatSweepAction.SkippedAlreadyActive -> {
                 logger.i(LogCategory.ARBITER, action.reason)
@@ -769,42 +1104,70 @@ class DualTransportArbiter(
     }
 
     private fun ensureSweepCountdownRunning() {
-        if (sweepTimerJob?.isActive == true) return
-        sweepTimerJob = scope.launch {
-            while (isActive && oatSweepCoordinator.activeZoneId != null) {
-                delay(3_000L)
-                val dev = repository.activeThermostat() ?: break
-                val st = _liveStatus.value ?: break
-                _zoneOatSnapshots.value = oatTracker.snapshots(
-                    config = repository.preferences.value.oatAirflowConfig,
-                    activeSweepZoneId = oatSweepCoordinator.activeZoneId,
-                    activeSweepRemainingSec = oatSweepCoordinator.remainingSeconds(),
-                )
-                updateResolvedOutdoor(st)
-                if (oatSweepCoordinator.remainingSeconds() <= 0L) {
-                    refreshNow(forceBypassSettle = true)
-                    tickOatSweep(dev, _liveStatus.value ?: st)
+        synchronized(timerLock) {
+            if (sweepTimerJob?.isActive == true) return
+            sweepTimerJob = scope.launch {
+                while (isActive && oatSweepCoordinator.activeZoneId != null) {
+                    delay(3_000L)
+                    if (!isActive || oatSweepCoordinator.activeZoneId == null) break
+                    if (effectiveRoute() == ActiveRoute.NONE) {
+                        // Do not spin forever if disconnected
+                        break
+                    }
+                    evalMutex.withLock {
+                        val st = _liveStatus.value ?: return@withLock
+                        _zoneOatSnapshots.value = oatTracker.snapshots(
+                            config = repository.preferences.value.oatAirflowConfig,
+                            activeSweepZoneId = oatSweepCoordinator.activeZoneId,
+                            activeSweepRemainingSec = oatSweepCoordinator.remainingSeconds(),
+                        )
+                        updateResolvedOutdoorLocked(st)
+                    }
+                    if (oatSweepCoordinator.remainingSeconds() <= 0L) {
+                        // refreshNowInternal() already invokes acceptIncomingStatus -> tickOatSweepLocked;
+                        // only fall back to ticking directly if the poll returned null!
+                        val refreshed = refreshNowInternal(forceBypassSettle = true)
+                        if (!refreshed) {
+                            evalMutex.withLock {
+                                val dev = repository.activeThermostat() ?: return@withLock
+                                val st = _liveStatus.value ?: return@withLock
+                                tickOatSweepLocked(dev, st)
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 
+    private fun cancelSweepTimer() {
+        synchronized(timerLock) {
+            sweepTimerJob?.cancel()
+            sweepTimerJob = null
+        }
+    }
+
     fun dismissAlert(alertId: String) {
         driftMonitor.dismiss(alertId)
-        _activeAlerts.value = _activeAlerts.value.filterNot { it.id == alertId }
+        dismissedAlertTimestamps[alertId] = System.currentTimeMillis()
+        _activeAlerts.update { list -> list.filterNot { it.id == alertId } }
     }
 
     fun reevaluateVirtualZonesNow() {
-        val device = repository.activeThermostat() ?: return
-        val status = _liveStatus.value ?: return
-        _zoneOatSnapshots.value = oatTracker.snapshots(
-            config = repository.preferences.value.oatAirflowConfig,
-            activeSweepZoneId = oatSweepCoordinator.activeZoneId,
-            activeSweepRemainingSec = oatSweepCoordinator.remainingSeconds(),
-        )
-        updateResolvedOutdoor(status)
-        evaluateBtSensorsAndAlerts(device, status)
-        evaluateAutoHeatCutoff(device, status)
+        scope.launch {
+            evalMutex.withLock {
+                val device = repository.activeThermostat() ?: return@withLock
+                val status = _liveStatus.value ?: return@withLock
+                _zoneOatSnapshots.value = oatTracker.snapshots(
+                    config = repository.preferences.value.oatAirflowConfig,
+                    activeSweepZoneId = oatSweepCoordinator.activeZoneId,
+                    activeSweepRemainingSec = oatSweepCoordinator.remainingSeconds(),
+                )
+                updateResolvedOutdoorLocked(status)
+                evaluateBtSensorsAndAlertsLocked(device, status)
+                evaluateAutoHeatCutoffLocked(device, status)
+            }
+        }
     }
 
     private fun resolveBtExteriorTempF(): Double? {
@@ -822,7 +1185,7 @@ class DualTransportArbiter(
         return extTemps.takeIf { it.isNotEmpty() }?.average()
     }
 
-    private fun updateResolvedOutdoor(status: ThermostatStatus) {
+    private fun updateResolvedOutdoorLocked(status: ThermostatStatus) {
         val oatCfg = repository.preferences.value.oatAirflowConfig
         val btExt = resolveBtExteriorTempF()
         val activeSweepZ = oatSweepCoordinator.activeZoneId
@@ -841,7 +1204,8 @@ class DualTransportArbiter(
         _resolvedOutdoorByZone.value = map
     }
 
-    private fun evaluateBtSensorsAndAlerts(device: SavedThermostat, status: ThermostatStatus) {
+    private fun evaluateBtSensorsAndAlertsLocked(device: SavedThermostat, status: ThermostatStatus) {
+        val evalStartedMs = System.currentTimeMillis()
         val prefs = repository.preferences.value
         val readings = envSensorScanner?.readings?.value.orEmpty()
         val alertCfg = prefs.driftAlertConfig
@@ -874,6 +1238,8 @@ class DualTransportArbiter(
                 exteriorTempF = resolvedOutdoor?.tempF,
                 staleTimeoutMs = staleMs,
                 exteriorOatStagnant = resolvedOutdoor?.isStagnant == true,
+                systemPower = status.systemPower,
+                autoModeDeadbandF = prefs.autoModeDeadbandF,
             )
             if (assignedForZone.isNotEmpty() || vCfg.enabled) {
                 nextVirtuals[zoneId] = vOut.snapshot
@@ -887,9 +1253,10 @@ class DualTransportArbiter(
             }
 
             val measuredTemp = vOut.snapshot.remoteTempF ?: z.insideTempF.toDouble()
+            val isAutoMode = z.mode?.category == ModeCategory.AUTO
             val targetTemp = if (vCfg.enabled) {
                 when (z.mode?.category) {
-                    dev.easytouch.rv.protocol.ModeCategory.AUTO ->
+                    ModeCategory.AUTO ->
                         if (measuredTemp >= vCfg.targetAutoCoolF) vCfg.targetAutoCoolF.toDouble()
                         else vCfg.targetAutoHeatF.toDouble()
                     else -> vCfg.targetTempF.toDouble()
@@ -897,6 +1264,12 @@ class DualTransportArbiter(
             } else {
                 z.activeSingleSetpoint()?.toDouble()
             }
+            val targetAutoHeatF = if (isAutoMode) {
+                if (vCfg.enabled) vCfg.targetAutoHeatF.toDouble() else z.autoHeatSp.toDouble()
+            } else null
+            val targetAutoCoolF = if (isAutoMode) {
+                if (vCfg.enabled) vCfg.targetAutoCoolF.toDouble() else z.autoCoolSp.toDouble()
+            } else null
 
             allAlerts += driftMonitor.evaluateZone(
                 zone = z,
@@ -909,6 +1282,8 @@ class DualTransportArbiter(
                 targetTempF = targetTemp,
                 sensorStale = vCfg.enabled && vOut.snapshot.isStale,
                 config = alertCfg,
+                targetAutoHeatF = targetAutoHeatF,
+                targetAutoCoolF = targetAutoCoolF,
             )
         }
 
@@ -950,14 +1325,22 @@ class DualTransportArbiter(
             }
         }
 
+        // Clear dismissed timestamps only for alerts that resolved BEFORE this evaluation began;
+        // never resurrect an alert dismissed concurrently by the user on Main thread!
+        val rawAlertIds = allAlerts.map { it.id }.toSet()
+        dismissedAlertTimestamps.entries.removeIf { (id, dismissedAt) ->
+            id !in rawAlertIds && dismissedAt < evalStartedMs
+        }
+        val filteredAlerts = allAlerts.filterNot { dismissedAlertTimestamps.containsKey(it.id) }
+
         _virtualSnapshots.value = nextVirtuals
-        _activeAlerts.value = allAlerts
-        if (allAlerts.isNotEmpty()) {
-            alertNotifier?.notifyAlerts(allAlerts)
+        _activeAlerts.update { filteredAlerts.filterNot { a -> dismissedAlertTimestamps.containsKey(a.id) } }
+        if (filteredAlerts.isNotEmpty()) {
+            alertNotifier?.notifyAlerts(filteredAlerts)
         }
     }
 
-    private fun evaluateAutoHeatCutoff(device: SavedThermostat, status: ThermostatStatus) {
+    private fun evaluateAutoHeatCutoffLocked(device: SavedThermostat, status: ThermostatStatus) {
         val decisions = linkedMapOf<Int, AutoHeatDecision>()
         val resolvedByZone = _resolvedOutdoorByZone.value
         for ((zoneId, z) in status.zones) {
@@ -991,23 +1374,38 @@ class DualTransportArbiter(
         _autoHeatDecisions.value = decisions
     }
 
-    private fun setRoute(route: ActiveRoute) {
-        _transportSnapshot.update { it.copy(activeRoute = route) }
-        updateSnapshotFromStates()
-    }
-
-    private fun updateSnapshotFromStates(
-        bleState: BleConnectionState = bleTransport.state.value,
-        cloudState: CloudConnectionState = cloudTransport.state.value,
-    ) {
+    private fun updateSnapshotFromStates() {
         _transportSnapshot.update { cur ->
+            if (activeDeviceId == null && repository.activeThermostat() == null) {
+                return@update TransportSnapshot(
+                    statusLine = "No thermostat configured",
+                    detailHint = "Scan over Bluetooth or sign in to Micro-Air Cloud to begin.",
+                )
+            }
+
+            // Always read live states directly inside .update {} so preempted collectors can
+            // never overwrite a newer transport state!
+            val bleState = bleTransport.state.value
+            val cloudState = cloudTransport.state.value
+
             val route = when {
                 bleState.isConnected -> ActiveRoute.BLE
                 cloudState is CloudConnectionState.Connected -> ActiveRoute.CLOUD
-                cur.activeRoute == ActiveRoute.BLE && !bleState.isConnected -> ActiveRoute.NONE
-                cur.activeRoute == ActiveRoute.CLOUD && cloudState !is CloudConnectionState.Connected -> ActiveRoute.NONE
-                else -> cur.activeRoute
+                else -> ActiveRoute.NONE
             }
+
+            if (pausedInBackground && route == ActiveRoute.NONE) {
+                return@update cur.copy(
+                    activeRoute = ActiveRoute.NONE,
+                    bleState = bleState,
+                    cloudState = cloudState,
+                    statusLine = "Paused in background (BLE released)",
+                    detailHint = null,
+                    isConnecting = false,
+                    requiresPasscodePrompt = false,
+                )
+            }
+
             val statusLine: String
             val hint: String?
             val isConnecting: Boolean
@@ -1076,14 +1474,30 @@ class DualTransportArbiter(
     }
 
     suspend fun shutdown() {
-        supervisorJob?.cancel()
-        backgroundGraceJob?.cancel()
-        sweepTimerJob?.cancel()
-        mobTickJob?.cancel()
-        mobAdvertiser?.stopAdvertising()
-        alertNotifier?.cancelMobHandoffChallenge()
-        coalescer.cancelAll()
-        bleTransport.disconnect("shutdown")
-        cloudTransport.disconnect()
+        supervisorGeneration.incrementAndGet()
+        val graceJob = synchronized(timerLock) {
+            backgroundGraceJob.also { backgroundGraceJob = null }
+        }
+        graceJob?.cancelAndJoin()
+        cancelPostWriteRefresh()
+        cancelSweepTimer()
+        stopMobTick()
+        lifecycleMutex.withLock {
+            supervisorStarting = false
+            lastSupervisorDeviceId = null
+            val prevJob = supervisorJob
+            supervisorJob = null
+            prevJob?.cancelAndJoin()
+            coalescer.cancelAll()
+            mobAdvertiser?.stopAdvertising()
+            alertNotifier?.cancelMobHandoffChallenge()
+            envSensorScanner?.stopListening()
+            bleTransport.disconnect("shutdown")
+            cloudTransport.disconnect()
+            connectedBleMac = null
+            connectedCloudTopic = null
+            repository.flushPendingWrites()
+            updateSnapshotFromStates()
+        }
     }
 }

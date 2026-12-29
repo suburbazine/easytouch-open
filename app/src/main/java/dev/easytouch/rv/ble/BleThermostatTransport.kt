@@ -22,14 +22,19 @@ import dev.easytouch.rv.protocol.ScheduleEvent
 import dev.easytouch.rv.protocol.ThermostatStatus
 import dev.easytouch.rv.protocol.WifiScanState
 import dev.easytouch.rv.protocol.ZoneConfig
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.firstOrNull
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -37,13 +42,15 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import java.util.TimeZone
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Coroutine-serialized Android BluetoothGatt transport engineered specifically around
  * Micro-Air EasyTouch RV firmware quirks:
  *
  * 1. Strict single-flight Mutex for every GATT op (prevents overlapping silent drops).
- * 2. Explicit TRANSPORT_LE + guaranteed gatt.disconnect() + gatt.close() + 400ms cooldown
+ * 2. Explicit TRANSPORT_LE + guaranteed gatt.disconnect() + gatt.close() + 350ms cooldown
  *    on every teardown (defeats GATT error 133 and ghost single-central locks).
  * 3. MTU 512 negotiation + adaptive WRITE_TYPE_DEFAULT vs WRITE_TYPE_NO_RESPONSE fallback
  *    (defeats GATT 0x0E Unlikely Error prepared-write disconnects on constrained stacks).
@@ -58,20 +65,34 @@ class BleThermostatTransport(
     private val scanner: BleScanner,
     private val logger: ProtocolLogger,
 ) {
+    private data class TaggedOp<T>(
+        val token: Long,
+        val gatt: BluetoothGatt,
+        val uuid: UUID? = null,
+        val charUuid: UUID? = null,
+        val deferred: CompletableDeferred<T> = CompletableDeferred(),
+    )
+
     private val bluetoothManager: BluetoothManager? =
         context.getSystemService(BluetoothManager::class.java)
 
+    // Strict lock ordering: sessionMutex -> opMutex -> gattCloseLock -> notifyLock
     private val opMutex = Mutex()
     private val sessionMutex = Mutex()
+    private val gattCloseLock = Any()
+    private val opTokenGen = AtomicLong(0L)
 
     private val _state = MutableStateFlow<BleConnectionState>(BleConnectionState.Idle)
     val state: StateFlow<BleConnectionState> = _state.asStateFlow()
 
-    @Volatile private var gatt: BluetoothGatt? = null
+    @Volatile private var activeGatt: BluetoothGatt? = null
+    @Volatile private var linkAlive: Boolean = false
+    @Volatile private var intentionalDisconnect: Boolean = false
     @Volatile private var connectedMac: String? = null
     @Volatile private var negotiatedMtu: Int = 23
     @Volatile private var lastRssi: Int? = null
     @Volatile private var useNoResponseWrite: Boolean = false
+    @Volatile private var noResponseSkipsCallback: Boolean = false
     @Volatile private var notifyEnabled: Boolean = false
     @Volatile private var authConfirmedMatched: Boolean = false
     @Volatile private var lastPasscodeWasEmpty: Boolean = true
@@ -80,32 +101,41 @@ class BleThermostatTransport(
     @Volatile private var emailForSync: String? = null
     @Volatile private var clockSyncRemaining: Int = 2
 
-    private var charStatusOnly: BluetoothGattCharacteristic? = null
-    private var charPassword: BluetoothGattCharacteristic? = null
-    private var charJsonCmd: BluetoothGattCharacteristic? = null
-    private var charJsonReturn: BluetoothGattCharacteristic? = null
+    @Volatile private var charStatusOnly: BluetoothGattCharacteristic? = null
+    @Volatile private var charPassword: BluetoothGattCharacteristic? = null
+    @Volatile private var charJsonCmd: BluetoothGattCharacteristic? = null
+    @Volatile private var charJsonReturn: BluetoothGattCharacteristic? = null
 
-    // Single-flight deferreds guarded by opMutex
+    // Single-flight tagged deferreds guarded by opMutex / sessionMutex
     @Volatile private var connectDeferred: CompletableDeferred<Int>? = null
-    @Volatile private var mtuDeferred: CompletableDeferred<Int>? = null
-    @Volatile private var servicesDeferred: CompletableDeferred<Int>? = null
-    @Volatile private var readDeferred: CompletableDeferred<Pair<Int, ByteArray>>? = null
-    @Volatile private var writeDeferred: CompletableDeferred<Int>? = null
-    @Volatile private var descriptorWriteDeferred: CompletableDeferred<Int>? = null
-    @Volatile private var rssiDeferred: CompletableDeferred<Int>? = null
+    @Volatile private var mtuOp: TaggedOp<Int>? = null
+    @Volatile private var servicesOp: TaggedOp<Int>? = null
+    @Volatile private var readOp: TaggedOp<Pair<Int, ByteArray>>? = null
+    @Volatile private var writeOp: TaggedOp<Int>? = null
+    @Volatile private var descriptorWriteOp: TaggedOp<Int>? = null
+    @Volatile private var rssiOp: TaggedOp<Int>? = null
 
     // Notification chunk accumulator for FF01
     private val notifyLock = Any()
     private val notifyBuffer = ByteArrayOutputStream()
     @Volatile private var notifyJsonDeferred: CompletableDeferred<String>? = null
 
-    var onAdaptiveNoResponseDetected: ((mac: String) -> Unit)? = null
-    var onUnexpectedDisconnect: ((mac: String, status: Int) -> Unit)? = null
+    @Volatile var onAdaptiveNoResponseDetected: ((mac: String) -> Unit)? = null
+    @Volatile var onUnexpectedDisconnect: ((mac: String, status: Int) -> Unit)? = null
+
+    fun isBluetoothEnabled(): Boolean = scanner.isBluetoothEnabled()
 
     private val gattCallback = object : BluetoothGattCallback() {
+        @SuppressLint("MissingPermission")
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
-            if (g !== gatt && gatt != null) {
-                // Stale callback from an already-closed BluetoothGatt instance
+            val isCurrent = synchronized(gattCloseLock) { g === activeGatt }
+            if (!isCurrent) {
+                // Stale callback from a closed or superseded BluetoothGatt instance.
+                // Never allow a leaked GATT to hold the thermostat's single BLE slot.
+                if (newState == BluetoothProfile.STATE_CONNECTED) {
+                    logger.w(LogCategory.BLE, "Closing stale/leaked BluetoothGatt on STATE_CONNECTED (status=$status)")
+                    runCatching { g.disconnect() }
+                }
                 runCatching { g.close() }
                 return
             }
@@ -113,19 +143,38 @@ class BleThermostatTransport(
             when (newState) {
                 BluetoothProfile.STATE_CONNECTED -> {
                     if (status == BluetoothGatt.GATT_SUCCESS) {
+                        synchronized(gattCloseLock) {
+                            if (g === activeGatt) linkAlive = true
+                        }
                         connectDeferred?.complete(status)
                     } else {
+                        synchronized(gattCloseLock) {
+                            if (g === activeGatt) {
+                                linkAlive = false
+                                lastDisconnectStatus = status
+                            }
+                        }
                         connectDeferred?.complete(status)
-                        handleUnexpectedLinkDrop(status)
+                        failPendingOperations("BLE connect failed (status=$status)")
+                        if (!intentionalDisconnect && _state.value is BleConnectionState.Connected) {
+                            handleUnexpectedLinkDrop(g, status)
+                        }
                     }
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> {
-                    connectDeferred?.complete(if (status == 0) -1 else status)
+                    val wasIntentional = synchronized(gattCloseLock) {
+                        if (g !== activeGatt) return
+                        linkAlive = false
+                        lastDisconnectStatus = status
+                        intentionalDisconnect
+                    }
+                    connectDeferred?.complete(if (status == BluetoothGatt.GATT_SUCCESS) -1 else status)
                     failPendingOperations("BLE link disconnected (status=$status)")
+                    if (wasIntentional) return
                     val wasConnected = _state.value is BleConnectionState.Connected
                     val mac = connectedMac
                     if (wasConnected && mac != null) {
-                        handleUnexpectedLinkDrop(status)
+                        handleUnexpectedLinkDrop(g, status)
                         onUnexpectedDisconnect?.invoke(mac, status)
                     }
                 }
@@ -133,16 +182,24 @@ class BleThermostatTransport(
         }
 
         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
+            if (g !== activeGatt) return
             logger.d(LogCategory.BLE, "onMtuChanged mtu=$mtu status=$status")
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 negotiatedMtu = mtu
             }
-            mtuDeferred?.complete(negotiatedMtu)
+            val op = mtuOp
+            if (op != null && op.gatt === g) {
+                op.deferred.complete(negotiatedMtu)
+            }
         }
 
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+            if (g !== activeGatt) return
             logger.d(LogCategory.BLE, "onServicesDiscovered status=$status count=${g.services.size}")
-            servicesDeferred?.complete(status)
+            val op = servicesOp
+            if (op != null && op.gatt === g) {
+                op.deferred.complete(status)
+            }
         }
 
         override fun onCharacteristicWrite(
@@ -150,7 +207,11 @@ class BleThermostatTransport(
             characteristic: BluetoothGattCharacteristic,
             status: Int,
         ) {
-            writeDeferred?.complete(status)
+            if (g !== activeGatt) return
+            val op = writeOp
+            if (op != null && op.gatt === g && op.uuid == characteristic.uuid) {
+                op.deferred.complete(status)
+            }
         }
 
         // Android 13+ (API 33+)
@@ -160,7 +221,11 @@ class BleThermostatTransport(
             value: ByteArray,
             status: Int,
         ) {
-            readDeferred?.complete(status to value.copyOf())
+            if (g !== activeGatt) return
+            val op = readOp
+            if (op != null && op.gatt === g && op.uuid == characteristic.uuid) {
+                op.deferred.complete(status to value.copyOf())
+            }
         }
 
         // Android 8-12 (API 26-32)
@@ -172,7 +237,11 @@ class BleThermostatTransport(
             status: Int,
         ) {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-                readDeferred?.complete(status to (characteristic.value?.copyOf() ?: ByteArray(0)))
+                if (g !== activeGatt) return
+                val op = readOp
+                if (op != null && op.gatt === g && op.uuid == characteristic.uuid) {
+                    op.deferred.complete(status to (characteristic.value?.copyOf() ?: ByteArray(0)))
+                }
             }
         }
 
@@ -181,7 +250,15 @@ class BleThermostatTransport(
             descriptor: BluetoothGattDescriptor,
             status: Int,
         ) {
-            descriptorWriteDeferred?.complete(status)
+            if (g !== activeGatt) return
+            val op = descriptorWriteOp
+            if (op != null &&
+                op.gatt === g &&
+                op.uuid == descriptor.uuid &&
+                (op.charUuid == null || op.charUuid == descriptor.characteristic?.uuid)
+            ) {
+                op.deferred.complete(status)
+            }
         }
 
         // Android 13+ (API 33+)
@@ -190,8 +267,9 @@ class BleThermostatTransport(
             characteristic: BluetoothGattCharacteristic,
             value: ByteArray,
         ) {
+            if (g !== activeGatt) return
             if (characteristic.uuid == EasyTouchConstants.JSON_RETURN_UUID) {
-                handleNotifyChunk(value)
+                handleNotifyChunk(g, value)
             }
         }
 
@@ -202,42 +280,57 @@ class BleThermostatTransport(
             g: BluetoothGatt,
             characteristic: BluetoothGattCharacteristic,
         ) {
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU &&
-                characteristic.uuid == EasyTouchConstants.JSON_RETURN_UUID
-            ) {
-                characteristic.value?.let(::handleNotifyChunk)
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                if (g !== activeGatt) return
+                if (characteristic.uuid == EasyTouchConstants.JSON_RETURN_UUID) {
+                    characteristic.value?.let { handleNotifyChunk(g, it) }
+                }
             }
         }
 
         override fun onReadRemoteRssi(g: BluetoothGatt, rssi: Int, status: Int) {
+            if (g !== activeGatt) return
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 lastRssi = rssi
             }
-            rssiDeferred?.complete(rssi)
+            val op = rssiOp
+            if (op != null && op.gatt === g) {
+                op.deferred.complete(rssi)
+            }
         }
     }
 
-    private fun handleNotifyChunk(chunk: ByteArray) {
+    private fun handleNotifyChunk(g: BluetoothGatt, chunk: ByteArray) {
         synchronized(notifyLock) {
+            val pending = notifyJsonDeferred
+            if (pending == null || g !== activeGatt) {
+                // Ignore unsolicited chunks when idle so corrupt/unsolicited bytes never poison notifyBuffer
+                if (notifyBuffer.size() > 0) notifyBuffer.reset()
+                return
+            }
+            if (notifyBuffer.size() + chunk.size > MAX_NOTIFY_BUFFER_BYTES) {
+                logger.w(LogCategory.BLE, "FF01 notify buffer exceeded $MAX_NOTIFY_BUFFER_BYTES bytes; dropping")
+                notifyBuffer.reset()
+                return
+            }
             notifyBuffer.write(chunk)
             val candidate = notifyBuffer.toByteArray().decodeToString().trim()
             if (EasyTouchCodec.parseJsonObject(candidate) != null) {
-                val pending = notifyJsonDeferred
                 notifyBuffer.reset()
                 notifyJsonDeferred = null
-                pending?.complete(candidate)
+                pending.complete(candidate)
             }
         }
     }
 
     private fun failPendingOperations(reason: String) {
         val ex = IllegalStateException(reason)
-        mtuDeferred?.completeExceptionally(ex)
-        servicesDeferred?.completeExceptionally(ex)
-        readDeferred?.completeExceptionally(ex)
-        writeDeferred?.completeExceptionally(ex)
-        descriptorWriteDeferred?.completeExceptionally(ex)
-        rssiDeferred?.completeExceptionally(ex)
+        mtuOp?.deferred?.completeExceptionally(ex)
+        servicesOp?.deferred?.completeExceptionally(ex)
+        readOp?.deferred?.completeExceptionally(ex)
+        writeOp?.deferred?.completeExceptionally(ex)
+        descriptorWriteOp?.deferred?.completeExceptionally(ex)
+        rssiOp?.deferred?.completeExceptionally(ex)
         synchronized(notifyLock) {
             notifyJsonDeferred?.completeExceptionally(ex)
             notifyJsonDeferred = null
@@ -245,10 +338,11 @@ class BleThermostatTransport(
         }
     }
 
-    private fun handleUnexpectedLinkDrop(status: Int) {
+    private fun handleUnexpectedLinkDrop(g: BluetoothGatt, status: Int) {
         lastDisconnectStatus = status
         logger.w(LogCategory.BLE, "BLE connection dropped unexpectedly (status=$status)")
-        closeGattInternal()
+        val closed = closeGattSafely(expectedGatt = g)
+        if (!closed) return
         if (status == 19 && lastPasscodeWasEmpty && !authConfirmedMatched) {
             _state.value = BleConnectionState.AuthFailed(
                 "Thermostat closed the connection (status 19) because it requires your Micro-Air account password.",
@@ -266,21 +360,38 @@ class BleThermostatTransport(
         _state.value = BleConnectionState.Error("Connection dropped (GATT $status)")
     }
 
+    /**
+     * Atomically detaches [activeGatt] (optionally matching [expectedGatt]) under [gattCloseLock]
+     * so `disconnect()` + `close()` is called at most once across Binder & coroutine threads.
+     */
     @SuppressLint("MissingPermission")
-    private fun closeGattInternal() {
-        val g = gatt
-        gatt = null
-        charStatusOnly = null
-        charPassword = null
-        charJsonCmd = null
-        charJsonReturn = null
-        notifyEnabled = false
-        negotiatedMtu = 23
-        if (g != null) {
-            runCatching { g.disconnect() }
-            runCatching { g.close() }
+    private fun closeGattSafely(expectedGatt: BluetoothGatt? = null): Boolean {
+        val toClose: BluetoothGatt? = synchronized(gattCloseLock) {
+            val cur = activeGatt
+            if (expectedGatt != null && cur !== expectedGatt) {
+                return false
+            }
+            activeGatt = null
+            linkAlive = false
+            charStatusOnly = null
+            charPassword = null
+            charJsonCmd = null
+            charJsonReturn = null
+            notifyEnabled = false
+            negotiatedMtu = 23
+            cur
         }
+        failPendingOperations("BLE GATT closed")
+        if (toClose != null) {
+            runCatching { toClose.disconnect() }
+            runCatching { toClose.close() }
+            return true
+        }
+        return false
     }
+
+    private fun isLinkUsable(g: BluetoothGatt): Boolean =
+        synchronized(gattCloseLock) { g === activeGatt && linkAlive }
 
     /**
      * Invoke hidden BluetoothGatt.refresh() via reflection to clear stale Android GATT caches
@@ -302,7 +413,7 @@ class BleThermostatTransport(
         maxAttempts: Int = 3,
     ): Boolean = sessionMutex.withLock {
         val normalizedMac = mac.uppercase()
-        if (_state.value is BleConnectionState.Connected && connectedMac == normalizedMac && gatt != null) {
+        if (_state.value is BleConnectionState.Connected && connectedMac == normalizedMac && activeGatt != null && linkAlive) {
             return@withLock true
         }
 
@@ -315,190 +426,293 @@ class BleThermostatTransport(
             return@withLock false
         }
 
-        disconnectInternal()
-        connectedMac = normalizedMac
-        useNoResponseWrite = preferNoResponse
-        authConfirmedMatched = false
-        lastPasscodeWasEmpty = passcode.isEmpty()
-        lastDisconnectStatus = 0
-        modelPrefix = knownModelPrefix
-        emailForSync = email
-        clockSyncRemaining = 2
+        try {
+            disconnectInternal(targetState = BleConnectionState.Idle)
+            connectedMac = normalizedMac
+            useNoResponseWrite = preferNoResponse
+            authConfirmedMatched = false
+            lastPasscodeWasEmpty = passcode.isEmpty()
+            lastDisconnectStatus = 0
+            modelPrefix = knownModelPrefix
+            emailForSync = email
+            clockSyncRemaining = 2
 
-        val adapter = bluetoothManager?.adapter ?: run {
-            _state.value = BleConnectionState.BluetoothOff
-            return@withLock false
-        }
+            val adapter = bluetoothManager?.adapter ?: run {
+                _state.value = BleConnectionState.BluetoothOff
+                return@withLock false
+            }
 
-        // Brief targeted scan first so Android's BLE stack caches fresh address type & RSSI
-        // (prevents GATT 133 on uncached/unbonded BLE peripherals).
-        _state.value = BleConnectionState.Scanning
-        val scanned = withTimeoutOrNull(scanTimeoutMs) {
-            scanner.scanDevices(filterMac = normalizedMac).firstOrNull { it.isNotEmpty() }?.firstOrNull()
-        }
-        if (scanned != null) {
-            lastRssi = scanned.rssi
-            if (modelPrefix.isEmpty()) modelPrefix = scanned.modelPrefix
-        } else {
-            logger.w(
-                LogCategory.BLE,
-                "Targeted scan did not see $normalizedMac in ${scanTimeoutMs}ms — trying direct connect (device may be busy or out of range)",
-            )
-        }
+            // Brief targeted scan first so Android's BLE stack caches fresh address type & RSSI
+            // (prevents GATT 133 on uncached/unbonded BLE peripherals).
+            _state.value = BleConnectionState.Scanning
+            val scanned = withTimeoutOrNull(scanTimeoutMs) {
+                scanner.scanDevices(filterMac = normalizedMac).firstOrNull { it.isNotEmpty() }?.firstOrNull()
+            }
+            if (scanned != null) {
+                lastRssi = scanned.rssi
+                if (modelPrefix.isEmpty()) modelPrefix = scanned.modelPrefix
+            } else {
+                logger.w(
+                    LogCategory.BLE,
+                    "Targeted scan did not see $normalizedMac in ${scanTimeoutMs}ms — trying direct connect (device may be busy or out of range)",
+                )
+            }
 
-        val remoteDevice: BluetoothDevice = try {
-            adapter.getRemoteDevice(normalizedMac)
-        } catch (t: Throwable) {
-            _state.value = BleConnectionState.Error("Invalid BLE MAC: $normalizedMac")
-            return@withLock false
-        }
+            val remoteDevice: BluetoothDevice = try {
+                adapter.getRemoteDevice(normalizedMac)
+            } catch (t: Throwable) {
+                _state.value = BleConnectionState.Error("Invalid BLE MAC: $normalizedMac")
+                return@withLock false
+            }
 
-        var lastStatus = -1
-        for (attempt in 1..maxAttempts) {
-            _state.value = BleConnectionState.Connecting(attempt)
-            logger.i(LogCategory.BLE, "Connecting to $normalizedMac (attempt $attempt/$maxAttempts)")
-
-            val connected = establishRawGatt(remoteDevice)
-            if (!connected) {
-                lastStatus = -1
-                closeGattInternal()
-                if (attempt < maxAttempts) {
-                    delay(450L * attempt)
+            var lastStatus = -1
+            for (attempt in 1..maxAttempts) {
+                if (!currentCoroutineContext().isActive) {
+                    throw CancellationException("BLE connect cancelled before attempt $attempt")
                 }
-                continue
-            }
+                _state.value = BleConnectionState.Connecting(attempt)
+                logger.i(LogCategory.BLE, "Connecting to $normalizedMac (attempt $attempt/$maxAttempts)")
 
-            // Negotiate MTU 512 BEFORE service discovery so JSON payloads fit in 1 ATT packet
-            _state.value = BleConnectionState.Negotiating
-            negotiateMtu()
-
-            // Discover services (with GATT cache refresh fallback on empty/missing 0x00FF)
-            var discovered = discoverVendorCharacteristics()
-            if (!discovered) {
-                logger.w(LogCategory.BLE, "Vendor service 0x00FF missing; refreshing Android GATT cache")
-                gatt?.let { refreshGattCache(it) }
-                delay(300)
-                discovered = discoverVendorCharacteristics()
-            }
-            if (!discovered) {
-                logger.e(LogCategory.BLE, "Service discovery failed to locate EasyTouch GATT characteristics")
-                closeGattInternal()
-                if (attempt < maxAttempts) delay(500L * attempt)
-                continue
-            }
-
-            // Enable NOTIFY on FF01 if supported by this firmware
-            enableReturnNotificationsIfSupported()
-
-            // Mandatory DD01 passcode handshake
-            if (charPassword != null) {
-                if (passcode.isNotEmpty()) {
-                    _state.value = BleConnectionState.Authenticating
-                    logger.d(LogCategory.BLE, "Sending DD01 passcode (length=${passcode.length})")
-                    when (authenticatePasscode(passcode)) {
-                        AuthOutcome.MATCHED -> {
-                            authConfirmedMatched = true
-                            logger.i(LogCategory.BLE, "DD01 passcode accepted (Matched)")
-                        }
-                        AuthOutcome.INVALID -> {
-                            logger.e(LogCategory.BLE, "DD01 passcode rejected (Invalid) — halting retries")
-                            closeGattInternal()
-                            _state.value = BleConnectionState.AuthFailed(
-                                "Thermostat rejected passcode. Enter the password linked to your Micro-Air account.",
-                            )
-                            return@withLock false
-                        }
-                        AuthOutcome.UNCONFIRMED -> {
-                            logger.w(LogCategory.BLE, "DD01 returned no explicit Matched/Invalid; proceeding")
-                        }
+                val connectStatus = establishRawGatt(remoteDevice)
+                val g = activeGatt
+                if (connectStatus != BluetoothGatt.GATT_SUCCESS || g == null || !isLinkUsable(g)) {
+                    lastStatus = if (connectStatus != BluetoothGatt.GATT_SUCCESS) {
+                        connectStatus
+                    } else {
+                        lastDisconnectStatus.takeIf { it != 0 } ?: -1
                     }
-                } else {
-                    logger.w(LogCategory.BLE, "No BLE passcode saved; attempting unauthenticated read (account-linked units will drop with status=19)")
+                    closeGattSafely()
+                    if (attempt < maxAttempts) {
+                        delay(450L * attempt)
+                    }
+                    continue
                 }
+
+                // Negotiate MTU 512 BEFORE service discovery so JSON payloads fit in 1 ATT packet
+                _state.value = BleConnectionState.Negotiating
+                opMutex.withLock { negotiateMtuLocked(g) }
+                if (!isLinkUsable(g)) {
+                    lastStatus = lastDisconnectStatus.takeIf { it != 0 } ?: -1
+                    logger.w(LogCategory.BLE, "BLE link dropped during MTU negotiation (status=$lastStatus)")
+                    closeGattSafely()
+                    if (attempt < maxAttempts) delay(450L * attempt)
+                    continue
+                }
+
+                // Discover services (with GATT cache refresh fallback on empty/missing 0x00FF)
+                var discovered = opMutex.withLock { discoverVendorCharacteristicsLocked(g) }
+                if (!discovered && isLinkUsable(g)) {
+                    logger.w(LogCategory.BLE, "Vendor service 0x00FF missing; refreshing Android GATT cache")
+                    refreshGattCache(g)
+                    delay(300)
+                    if (isLinkUsable(g)) {
+                        discovered = opMutex.withLock { discoverVendorCharacteristicsLocked(g) }
+                    }
+                }
+                if (!discovered || !isLinkUsable(g)) {
+                    lastStatus = lastDisconnectStatus.takeIf { it != 0 } ?: -1
+                    logger.e(LogCategory.BLE, "Service discovery failed to locate EasyTouch GATT characteristics (status=$lastStatus)")
+                    closeGattSafely()
+                    if (attempt < maxAttempts) delay(500L * attempt)
+                    continue
+                }
+
+                // Enable NOTIFY on FF01 if supported by this firmware
+                opMutex.withLock { enableReturnNotificationsIfSupportedLocked(g) }
+                if (!isLinkUsable(g)) {
+                    lastStatus = lastDisconnectStatus.takeIf { it != 0 } ?: -1
+                    logger.w(LogCategory.BLE, "BLE link dropped during CCCD notify setup (status=$lastStatus)")
+                    closeGattSafely()
+                    if (attempt < maxAttempts) delay(450L * attempt)
+                    continue
+                }
+
+                // Mandatory DD01 passcode handshake
+                if (charPassword != null) {
+                    if (passcode.isNotEmpty()) {
+                        _state.value = BleConnectionState.Authenticating
+                        logger.d(LogCategory.BLE, "Sending DD01 passcode (length=${passcode.length})")
+                        val authOutcome = opMutex.withLock { authenticatePasscodeLocked(g, passcode) }
+                        if (!isLinkUsable(g)) {
+                            val dropStatus = lastDisconnectStatus
+                            closeGattSafely()
+                            if (dropStatus == 19) {
+                                logger.e(LogCategory.BLE, "Peer closed BLE link (status=19) during DD01 authentication — wrong passcode")
+                                _state.value = BleConnectionState.AuthFailed(
+                                    "Thermostat closed the connection (status 19) during authentication. Check your Micro-Air account password.",
+                                )
+                                return@withLock false
+                            }
+                            lastStatus = dropStatus.takeIf { it != 0 } ?: -1
+                            logger.w(LogCategory.BLE, "BLE link dropped during authentication (status=$lastStatus)")
+                            if (attempt < maxAttempts) delay(450L * attempt)
+                            continue
+                        }
+                        when (authOutcome) {
+                            AuthOutcome.MATCHED -> {
+                                authConfirmedMatched = true
+                                logger.i(LogCategory.BLE, "DD01 passcode accepted (Matched)")
+                            }
+                            AuthOutcome.INVALID -> {
+                                logger.e(LogCategory.BLE, "DD01 passcode rejected (Invalid) — halting retries")
+                                closeGattSafely()
+                                _state.value = BleConnectionState.AuthFailed(
+                                    "Thermostat rejected passcode. Enter the password linked to your Micro-Air account.",
+                                )
+                                return@withLock false
+                            }
+                            AuthOutcome.UNCONFIRMED -> {
+                                logger.w(LogCategory.BLE, "DD01 returned no explicit Matched/Invalid; proceeding")
+                            }
+                        }
+                    } else {
+                        logger.w(LogCategory.BLE, "No BLE passcode saved; attempting unauthenticated read (account-linked units will drop with status=19)")
+                    }
+                }
+
+                // Final link-alive verification before publishing Connected
+                if (!isLinkUsable(g)) {
+                    lastStatus = lastDisconnectStatus.takeIf { it != 0 } ?: -1
+                    closeGattSafely()
+                    if (attempt < maxAttempts) delay(450L * attempt)
+                    continue
+                }
+
+                _state.value = BleConnectionState.Connected(
+                    rssi = lastRssi,
+                    mtu = negotiatedMtu,
+                    writeNoResponse = useNoResponseWrite,
+                    notifyEnabled = notifyEnabled,
+                )
+                logger.i(
+                    LogCategory.BLE,
+                    "Connected to $normalizedMac (MTU=$negotiatedMtu, noResp=$useNoResponseWrite, notify=$notifyEnabled, BB01=${charStatusOnly != null}, DD01=${charPassword != null}, authMatched=$authConfirmedMatched)",
+                )
+                return@withLock true
             }
 
-            _state.value = BleConnectionState.Connected(
-                rssi = lastRssi,
-                mtu = negotiatedMtu,
-                writeNoResponse = useNoResponseWrite,
-                notifyEnabled = notifyEnabled,
-            )
-            logger.i(
-                LogCategory.BLE,
-                "Connected to $normalizedMac (MTU=$negotiatedMtu, noResp=$useNoResponseWrite, notify=$notifyEnabled, BB01=${charStatusOnly != null}, DD01=${charPassword != null}, authMatched=$authConfirmedMatched)",
-            )
-            return@withLock true
+            closeGattSafely()
+            _state.value = if (scanned == null) {
+                BleConnectionState.BusyByOtherClient(
+                    "Thermostat not advertising. It may be out of range, unpowered, or held by another phone / Home Assistant (EasyTouch allows 1 BLE client at a time).",
+                )
+            } else {
+                BleConnectionState.Error("Failed to connect after $maxAttempts attempts (lastStatus=$lastStatus)")
+            }
+            false
+        } catch (ce: CancellationException) {
+            synchronized(gattCloseLock) { intentionalDisconnect = true }
+            closeGattSafely()
+            _state.update { cur ->
+                if (cur is BleConnectionState.Scanning ||
+                    cur is BleConnectionState.Connecting ||
+                    cur is BleConnectionState.Negotiating ||
+                    cur is BleConnectionState.Authenticating
+                ) {
+                    BleConnectionState.Idle
+                } else {
+                    cur
+                }
+            }
+            throw ce
         }
-
-        closeGattInternal()
-        _state.value = if (scanned == null) {
-            BleConnectionState.BusyByOtherClient(
-                "Thermostat not advertising. It may be out of range, unpowered, or held by another phone / Home Assistant (EasyTouch allows 1 BLE client at a time).",
-            )
-        } else {
-            BleConnectionState.Error("Failed to connect after $maxAttempts attempts (lastStatus=$lastStatus)")
-        }
-        false
     }
 
     @SuppressLint("MissingPermission")
-    private suspend fun establishRawGatt(device: BluetoothDevice): Boolean {
+    private suspend fun establishRawGatt(device: BluetoothDevice): Int {
         val deferred = CompletableDeferred<Int>()
         connectDeferred = deferred
         return try {
-            val g = withContext(Dispatchers.Main) {
-                device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+            val callerContext = currentCoroutineContext()
+            val g: BluetoothGatt? = withContext(Dispatchers.Main + NonCancellable) {
+                if (!callerContext.isActive) {
+                    null
+                } else {
+                    val created = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+                    if (created == null) {
+                        null
+                    } else if (!callerContext.isActive) {
+                        // Coroutine cancelled while connectGatt was executing — close immediately so slot never leaks
+                        runCatching { created.disconnect() }
+                        runCatching { created.close() }
+                        null
+                    } else {
+                        synchronized(gattCloseLock) {
+                            activeGatt = created
+                            linkAlive = false
+                            lastDisconnectStatus = 0
+                            intentionalDisconnect = false
+                        }
+                        created
+                    }
+                }
             }
-            gatt = g
+            if (g == null) {
+                if (!callerContext.isActive) throw CancellationException("BLE connect cancelled before GATT creation")
+                logger.w(LogCategory.BLE, "device.connectGatt returned null")
+                return -1
+            }
+
             val status = withTimeout(10_000L) { deferred.await() }
             if (status == BluetoothGatt.GATT_SUCCESS) {
-                true
+                BluetoothGatt.GATT_SUCCESS
             } else {
                 logger.w(LogCategory.BLE, "GATT connect returned status=$status")
-                false
+                status
             }
         } catch (t: TimeoutCancellationException) {
+            if (!currentCoroutineContext().isActive) throw t
             logger.w(LogCategory.BLE, "GATT connect timed out (10s)")
-            false
+            -2
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             logger.e(LogCategory.BLE, "GATT connect exception: ${t.message}")
-            false
+            -1
         } finally {
-            connectDeferred = null
+            if (connectDeferred === deferred) connectDeferred = null
         }
     }
 
     @SuppressLint("MissingPermission")
-    private suspend fun negotiateMtu() {
-        val g = gatt ?: return
-        val deferred = CompletableDeferred<Int>()
-        mtuDeferred = deferred
+    private suspend fun negotiateMtuLocked(g: BluetoothGatt) {
+        if (!isLinkUsable(g)) return
+        val op = TaggedOp<Int>(opTokenGen.incrementAndGet(), g)
+        mtuOp = op
         try {
             if (g.requestMtu(512)) {
-                withTimeoutOrNull(3_000L) { deferred.await() }
+                withTimeoutOrNull(3_000L) { op.deferred.await() }
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: Throwable) {
             // Keep default MTU 23
         } finally {
-            mtuDeferred = null
+            if (mtuOp?.token == op.token) mtuOp = null
         }
     }
 
     @SuppressLint("MissingPermission")
-    private suspend fun discoverVendorCharacteristics(): Boolean {
-        val g = gatt ?: return false
-        val deferred = CompletableDeferred<Int>()
-        servicesDeferred = deferred
+    private suspend fun discoverVendorCharacteristicsLocked(g: BluetoothGatt): Boolean {
+        if (!isLinkUsable(g)) return false
+        val op = TaggedOp<Int>(opTokenGen.incrementAndGet(), g)
+        servicesOp = op
         val status = try {
             if (!g.discoverServices()) return false
-            withTimeout(8_000L) { deferred.await() }
+            withTimeout(8_000L) { op.deferred.await() }
+        } catch (t: TimeoutCancellationException) {
+            if (!currentCoroutineContext().isActive) throw t
+            logger.w(LogCategory.BLE, "discoverServices timed out (8s)")
+            return false
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             logger.w(LogCategory.BLE, "discoverServices failed: ${t.message}")
             return false
         } finally {
-            servicesDeferred = null
+            if (servicesOp?.token == op.token) servicesOp = null
         }
-        if (status != BluetoothGatt.GATT_SUCCESS) return false
+        if (status != BluetoothGatt.GATT_SUCCESS || !isLinkUsable(g)) return false
 
         val service = g.getService(EasyTouchConstants.SERVICE_UUID) ?: return false
         val charSummary = service.characteristics.joinToString(", ") { c ->
@@ -515,25 +729,33 @@ class BleThermostatTransport(
         }
         logger.i(LogCategory.BLE, "Service 00FF chars: $charSummary")
 
-        charStatusOnly = service.getCharacteristic(EasyTouchConstants.STATUS_ONLY_UUID)
-        charPassword = service.getCharacteristic(EasyTouchConstants.PASSWORD_UUID)
-        charJsonCmd = service.getCharacteristic(EasyTouchConstants.JSON_CMD_UUID)
-        charJsonReturn = service.getCharacteristic(EasyTouchConstants.JSON_RETURN_UUID)
+        val statusChar = service.getCharacteristic(EasyTouchConstants.STATUS_ONLY_UUID)
+        val pwChar = service.getCharacteristic(EasyTouchConstants.PASSWORD_UUID)
+        val cmdChar = service.getCharacteristic(EasyTouchConstants.JSON_CMD_UUID)
+        val retChar = service.getCharacteristic(EasyTouchConstants.JSON_RETURN_UUID)
+
+        synchronized(gattCloseLock) {
+            if (g !== activeGatt) return false
+            charStatusOnly = statusChar
+            charPassword = pwChar
+            charJsonCmd = cmdChar
+            charJsonReturn = retChar
+        }
 
         // If command char only allows write-without-response, enable adaptive flag immediately
-        val cmdProps = charJsonCmd?.properties ?: 0
+        val cmdProps = cmdChar?.properties ?: 0
         if ((cmdProps and BluetoothGattCharacteristic.PROPERTY_WRITE) == 0 &&
             (cmdProps and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0
         ) {
             useNoResponseWrite = true
         }
 
-        return charJsonCmd != null && charJsonReturn != null
+        return cmdChar != null && retChar != null
     }
 
     @SuppressLint("MissingPermission")
-    private suspend fun enableReturnNotificationsIfSupported() {
-        val g = gatt ?: return
+    private suspend fun enableReturnNotificationsIfSupportedLocked(g: BluetoothGatt) {
+        if (!isLinkUsable(g)) return
         val retChar = charJsonReturn ?: return
         val supportsNotify = (retChar.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0
         if (!supportsNotify) {
@@ -544,36 +766,56 @@ class BleThermostatTransport(
             notifyEnabled = false
             return
         }
-        val ok = runCatching {
-            if (!g.setCharacteristicNotification(retChar, true)) return@runCatching false
-            val deferred = CompletableDeferred<Int>()
-            descriptorWriteDeferred = deferred
-            val initiated = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                g.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) ==
-                    BluetoothStatusCodes.SUCCESS
+        val op = TaggedOp<Int>(
+            token = opTokenGen.incrementAndGet(),
+            gatt = g,
+            uuid = cccd.uuid,
+            charUuid = retChar.uuid,
+        )
+        descriptorWriteOp = op
+        val ok = try {
+            if (!g.setCharacteristicNotification(retChar, true)) {
+                false
             } else {
-                @Suppress("DEPRECATION")
-                cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                @Suppress("DEPRECATION")
-                g.writeDescriptor(cccd)
+                val initiated = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    g.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) ==
+                        BluetoothStatusCodes.SUCCESS
+                } else {
+                    @Suppress("DEPRECATION")
+                    cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                    @Suppress("DEPRECATION")
+                    g.writeDescriptor(cccd)
+                }
+                if (!initiated) {
+                    false
+                } else {
+                    withTimeout(3_000L) { op.deferred.await() } == BluetoothGatt.GATT_SUCCESS
+                }
             }
-            if (!initiated) return@runCatching false
-            withTimeout(3_000L) { deferred.await() } == BluetoothGatt.GATT_SUCCESS
-        }.getOrDefault(false)
-        descriptorWriteDeferred = null
+        } catch (t: TimeoutCancellationException) {
+            if (!currentCoroutineContext().isActive) throw t
+            false
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            false
+        } finally {
+            if (descriptorWriteOp?.token == op.token) descriptorWriteOp = null
+        }
         notifyEnabled = ok
         logger.d(LogCategory.BLE, "FF01 notify enabled=$notifyEnabled")
     }
 
     private enum class AuthOutcome { MATCHED, INVALID, UNCONFIRMED }
 
-    private suspend fun authenticatePasscode(passcode: String): AuthOutcome {
+    private suspend fun authenticatePasscodeLocked(g: BluetoothGatt, passcode: String): AuthOutcome {
         val pwChar = charPassword ?: return AuthOutcome.UNCONFIRMED
         val bytes = passcode.encodeToByteArray()
-        val wrote = writeCharAdaptive(pwChar, bytes)
-        if (!wrote) return AuthOutcome.UNCONFIRMED
+        val wrote = writeCharAdaptiveLocked(g, pwChar, bytes)
+        if (!wrote || !isLinkUsable(g)) return AuthOutcome.UNCONFIRMED
         delay(250)
-        val replyBytes = readChar(pwChar) ?: return AuthOutcome.UNCONFIRMED
+        if (!isLinkUsable(g)) return AuthOutcome.UNCONFIRMED
+        val replyBytes = readCharLocked(g, pwChar) ?: return AuthOutcome.UNCONFIRMED
         val reply = replyBytes.decodeToString().trim()
         logger.d(LogCategory.BLE, "DD01 auth reply: $reply")
         return when {
@@ -584,11 +826,12 @@ class BleThermostatTransport(
     }
 
     @SuppressLint("MissingPermission")
-    private suspend fun writeCharAdaptive(
+    private suspend fun writeCharAdaptiveLocked(
+        g: BluetoothGatt,
         char: BluetoothGattCharacteristic,
         payload: ByteArray,
     ): Boolean {
-        val g = gatt ?: return false
+        if (!isLinkUsable(g)) return false
         val usableMtu = (negotiatedMtu - 3).coerceAtLeast(20)
         val supportsNoResp = (char.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0
         val supportsDefault = (char.properties and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0
@@ -601,8 +844,9 @@ class BleThermostatTransport(
             else -> false
         }
 
-        val firstStatus = writeCharRaw(g, char, payload, noResponse = firstNoResp)
+        val firstStatus = writeCharRawLocked(g, char, payload, noResponse = firstNoResp)
         if (firstStatus == BluetoothGatt.GATT_SUCCESS) return true
+        if (!isLinkUsable(g)) return false
 
         // GATT 0x0E (14 = Unlikely Error) or 133 on write-with-response -> auto-switch to NO_RESPONSE!
         if (!firstNoResp && supportsNoResp && (firstStatus == 0x0E || firstStatus == 133 || firstStatus == -1)) {
@@ -612,26 +856,27 @@ class BleThermostatTransport(
             )
             useNoResponseWrite = true
             connectedMac?.let { onAdaptiveNoResponseDetected?.invoke(it) }
-            val retryStatus = writeCharRaw(g, char, payload, noResponse = true)
+            val retryStatus = writeCharRawLocked(g, char, payload, noResponse = true)
             return retryStatus == BluetoothGatt.GATT_SUCCESS
         }
         return false
     }
 
     @SuppressLint("MissingPermission")
-    private suspend fun writeCharRaw(
+    private suspend fun writeCharRawLocked(
         g: BluetoothGatt,
         char: BluetoothGattCharacteristic,
         payload: ByteArray,
         noResponse: Boolean,
     ): Int {
+        if (!isLinkUsable(g)) return -3
         val writeType = if (noResponse) {
             BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
         } else {
             BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
         }
-        val deferred = CompletableDeferred<Int>()
-        writeDeferred = deferred
+        val op = TaggedOp<Int>(opTokenGen.incrementAndGet(), g, uuid = char.uuid)
+        writeOp = op
         return try {
             val initiated = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 g.writeCharacteristic(char, payload, writeType) == BluetoothStatusCodes.SUCCESS
@@ -647,32 +892,55 @@ class BleThermostatTransport(
                 logger.w(LogCategory.BLE, "writeCharacteristic returned false (noResp=$noResponse)")
                 return -1
             }
-            withTimeout(5_000L) { deferred.await() }
+            if (noResponse && noResponseSkipsCallback) {
+                // Known stack that omits onCharacteristicWrite for WRITE_TYPE_NO_RESPONSE
+                delay(60L)
+                return if (isLinkUsable(g)) BluetoothGatt.GATT_SUCCESS else -3
+            }
+            val timeoutMs = if (noResponse) NO_RESPONSE_WRITE_TIMEOUT_MS else 5_000L
+            withTimeout(timeoutMs) { op.deferred.await() }
         } catch (t: TimeoutCancellationException) {
+            if (!currentCoroutineContext().isActive) throw t
             // Some Android stacks don't fire onCharacteristicWrite for WRITE_TYPE_NO_RESPONSE
-            if (noResponse) BluetoothGatt.GATT_SUCCESS else -2
+            if (noResponse && isLinkUsable(g)) {
+                if (!noResponseSkipsCallback) {
+                    noResponseSkipsCallback = true
+                    logger.d(LogCategory.BLE, "Stack omitted WRITE_TYPE_NO_RESPONSE callback; enabling fast no-response pacing")
+                }
+                BluetoothGatt.GATT_SUCCESS
+            } else {
+                -2
+            }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             logger.w(LogCategory.BLE, "writeCharacteristic error: ${t.message}")
             -3
         } finally {
-            writeDeferred = null
+            if (writeOp?.token == op.token) writeOp = null
         }
     }
 
     @SuppressLint("MissingPermission")
-    private suspend fun readChar(char: BluetoothGattCharacteristic): ByteArray? {
-        val g = gatt ?: return null
-        val deferred = CompletableDeferred<Pair<Int, ByteArray>>()
-        readDeferred = deferred
+    private suspend fun readCharLocked(g: BluetoothGatt, char: BluetoothGattCharacteristic): ByteArray? {
+        if (!isLinkUsable(g)) return null
+        val op = TaggedOp<Pair<Int, ByteArray>>(opTokenGen.incrementAndGet(), g, uuid = char.uuid)
+        readOp = op
         return try {
             if (!g.readCharacteristic(char)) return null
-            val (status, bytes) = withTimeout(5_000L) { deferred.await() }
+            val (status, bytes) = withTimeout(5_000L) { op.deferred.await() }
             if (status == BluetoothGatt.GATT_SUCCESS) bytes else null
+        } catch (t: TimeoutCancellationException) {
+            if (!currentCoroutineContext().isActive) throw t
+            logger.d(LogCategory.BLE, "readCharacteristic(${char.uuid}) timed out")
+            null
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             logger.d(LogCategory.BLE, "readCharacteristic(${char.uuid}) error: ${t.message}")
             null
         } finally {
-            readDeferred = null
+            if (readOp?.token == op.token) readOp = null
         }
     }
 
@@ -684,8 +952,14 @@ class BleThermostatTransport(
         expectType: ResponseType?,
         timeoutMs: Long = 6_000L,
     ): String? = opMutex.withLock {
-        val cmdChar = charJsonCmd ?: return@withLock null
-        val retChar = charJsonReturn ?: return@withLock null
+        if (!_state.value.isConnected) return@withLock null
+        val (g, cmdChar, retChar) = synchronized(gattCloseLock) {
+            val cur = activeGatt
+            val c = charJsonCmd
+            val r = charJsonReturn
+            if (cur == null || !linkAlive || c == null || r == null) return@withLock null
+            Triple(cur, c, r)
+        }
 
         logger.d(LogCategory.PROTOCOL, "BLE -> $commandJson")
 
@@ -698,68 +972,100 @@ class BleThermostatTransport(
             null
         }
 
-        val wrote = writeCharAdaptive(cmdChar, commandJson.encodeToByteArray())
-        if (!wrote) {
-            synchronized(notifyLock) { notifyJsonDeferred = null }
-            return@withLock null
-        }
+        try {
+            val wrote = writeCharAdaptiveLocked(g, cmdChar, commandJson.encodeToByteArray())
+            if (!wrote || !isLinkUsable(g)) {
+                return@withLock null
+            }
 
-        // First try awaiting notification if enabled (fast path)
-        if (notifyWaiter != null) {
-            val notified = withTimeoutOrNull(1_800L) { notifyWaiter.await() }
-            if (notified != null) {
-                val rt = EasyTouchCodec.classifyResponse(notified)
-                if (expectType == null || rt == expectType || rt == ResponseType.INVALID) {
-                    logger.d(LogCategory.PROTOCOL, "BLE <- (notify) $notified")
-                    return@withLock notified
+            // First try awaiting notification if enabled (fast path)
+            if (notifyWaiter != null) {
+                val notified = try {
+                    withTimeoutOrNull(1_800L) { notifyWaiter.await() }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    null
+                }
+                if (notified != null) {
+                    val rt = EasyTouchCodec.classifyResponse(notified)
+                    if (expectType == null || rt == expectType || rt == ResponseType.INVALID) {
+                        logger.d(LogCategory.PROTOCOL, "BLE <- (notify) $notified")
+                        return@withLock notified
+                    }
+                }
+                synchronized(notifyLock) {
+                    if (notifyJsonDeferred === notifyWaiter) {
+                        notifyJsonDeferred = null
+                        notifyBuffer.reset()
+                    }
                 }
             }
-            synchronized(notifyLock) { notifyJsonDeferred = null }
-        }
 
-        // RT-correlated READ polling fallback (reliable on every firmware revision)
-        val deadline = System.currentTimeMillis() + timeoutMs
-        delay(220)
-        while (System.currentTimeMillis() < deadline) {
-            val raw = readChar(retChar)
-            if (raw != null && raw.isNotEmpty()) {
-                val text = raw.decodeToString().trim()
-                if (EasyTouchCodec.parseJsonObject(text) != null) {
-                    val rt = EasyTouchCodec.classifyResponse(text)
-                    if (rt == ResponseType.INVALID) {
-                        logger.w(LogCategory.PROTOCOL, "BLE <- INVALID: $text")
-                        return@withLock text
+            // RT-correlated READ polling fallback (reliable on every firmware revision)
+            val deadline = System.currentTimeMillis() + timeoutMs
+            delay(220)
+            while (System.currentTimeMillis() < deadline) {
+                if (!isLinkUsable(g) || !_state.value.isConnected) {
+                    logger.d(LogCategory.BLE, "Aborting FF01 read-poll: BLE link no longer active")
+                    return@withLock null
+                }
+                val raw = readCharLocked(g, retChar)
+                if (!isLinkUsable(g)) return@withLock null
+                if (raw != null && raw.isNotEmpty()) {
+                    val text = raw.decodeToString().trim()
+                    if (EasyTouchCodec.parseJsonObject(text) != null) {
+                        val rt = EasyTouchCodec.classifyResponse(text)
+                        if (rt == ResponseType.INVALID) {
+                            logger.w(LogCategory.PROTOCOL, "BLE <- INVALID: $text")
+                            return@withLock text
+                        }
+                        if (expectType == null || rt == expectType) {
+                            logger.d(LogCategory.PROTOCOL, "BLE <- (read) $text")
+                            return@withLock text
+                        }
+                        logger.d(LogCategory.BLE, "FF01 still holding $rt while awaiting $expectType; retrying")
                     }
-                    if (expectType == null || rt == expectType) {
-                        logger.d(LogCategory.PROTOCOL, "BLE <- (read) $text")
-                        return@withLock text
+                }
+                delay(280)
+            }
+            logger.w(LogCategory.BLE, "Timed out awaiting $expectType reply (${timeoutMs}ms)")
+            null
+        } finally {
+            if (notifyWaiter != null) {
+                synchronized(notifyLock) {
+                    if (notifyJsonDeferred === notifyWaiter) {
+                        notifyJsonDeferred = null
+                        notifyBuffer.reset()
                     }
-                    logger.d(LogCategory.BLE, "FF01 still holding $rt while awaiting $expectType; retrying")
                 }
             }
-            delay(280)
         }
-        logger.w(LogCategory.BLE, "Timed out awaiting $expectType reply (${timeoutMs}ms)")
-        null
     }
 
     // ── Public High-Level Operations ────────────────────────────────────────
 
     suspend fun fetchStatus(syncClock: Boolean = false): ThermostatStatus? {
-        if (gatt == null) return null
+        if (!_state.value.isConnected || activeGatt == null || !linkAlive) return null
 
         // Opportunistic BB01 read (fast status + global PWR field on 350-series)
         var bb01Pwr: Boolean? = null
-        charStatusOnly?.let { bbChar ->
-            val rawBb = opMutex.withLock { readChar(bbChar) }?.decodeToString()?.trim()
-            if (!rawBb.isNullOrEmpty()) {
-                val parsedBb = EasyTouchCodec.parseStatus(rawBb, modelPrefixHint = modelPrefix)
-                if (parsedBb != null) {
-                    bb01Pwr = parsedBb.systemPower
-                    if (!syncClock && clockSyncRemaining <= 0) {
-                        refreshRssiQuietly()
-                        return parsedBb
-                    }
+        val rawBb = opMutex.withLock {
+            if (!_state.value.isConnected) return@withLock null
+            val pair = synchronized(gattCloseLock) {
+                val cur = activeGatt
+                val bb = charStatusOnly
+                if (cur != null && linkAlive && bb != null) cur to bb else null
+            } ?: return@withLock null
+            readCharLocked(pair.first, pair.second)?.decodeToString()?.trim()
+        }
+        if (!rawBb.isNullOrEmpty()) {
+            val parsedBb = EasyTouchCodec.parseStatus(rawBb, modelPrefixHint = modelPrefix)
+            if (parsedBb != null) {
+                bb01Pwr = parsedBb.systemPower
+                if (!syncClock && clockSyncRemaining <= 0) {
+                    refreshRssiQuietly()
+                    return parsedBb
                 }
             }
         }
@@ -787,9 +1093,10 @@ class BleThermostatTransport(
     }
 
     suspend fun fetchZoneConfigs(zoneIds: Collection<Int> = (0 until EasyTouchConstants.MAX_CONFIG_ZONES).toList()): Map<Int, ZoneConfig> {
-        if (gatt == null) return emptyMap()
+        if (!_state.value.isConnected || activeGatt == null || !linkAlive) return emptyMap()
         val result = linkedMapOf<Int, ZoneConfig>()
         for (z in zoneIds) {
+            if (!_state.value.isConnected || activeGatt == null || !linkAlive) break
             val reply = exchangeJson(EasyTouchCodec.buildGetConfig(z), ResponseType.CONFIG, timeoutMs = 4_000L)
             if (reply != null) {
                 val cfg = EasyTouchCodec.parseZoneConfig(reply, expectedZone = z)
@@ -802,36 +1109,38 @@ class BleThermostatTransport(
     }
 
     suspend fun sendChangeJson(changeJson: String): Boolean {
-        if (gatt == null) return false
+        if (!_state.value.isConnected || activeGatt == null || !linkAlive) return false
         val reply = exchangeJson(changeJson, ResponseType.OK, timeoutMs = 5_000L) ?: return false
         val rt = EasyTouchCodec.classifyResponse(reply)
         return rt == ResponseType.OK || rt == ResponseType.STATUS
     }
 
     suspend fun fetchExtraData(zone: Int): ExtraData? {
-        if (gatt == null) return null
+        if (!_state.value.isConnected || activeGatt == null || !linkAlive) return null
         val reply = exchangeJson(EasyTouchCodec.buildExtraData(zone), ResponseType.EXTRA_DATA, timeoutMs = 4_000L)
             ?: return null
         return EasyTouchCodec.parseExtraData(reply, modelPrefix = modelPrefix)
     }
 
     suspend fun fetchScheduleDay(dayIndex: Int): ScheduleDay? {
-        if (gatt == null) return null
+        if (!_state.value.isConnected || activeGatt == null || !linkAlive) return null
         val reply = exchangeJson(EasyTouchCodec.buildGetSchedule(dayIndex), ResponseType.SCHEDULE, timeoutMs = 4_000L)
             ?: return null
         return EasyTouchCodec.parseScheduleDay(reply)
     }
 
     suspend fun saveScheduleDay(dayIndex: Int, events: List<ScheduleEvent>): Boolean {
-        if (gatt == null) return false
+        if (!_state.value.isConnected || activeGatt == null || !linkAlive) return false
         return sendChangeJson(EasyTouchCodec.buildSetSchedule(dayIndex, events))
     }
 
     suspend fun scanWifiSsids(): List<String> {
-        if (gatt == null) return emptyList()
+        if (!_state.value.isConnected || activeGatt == null || !linkAlive) return emptyList()
         exchangeJson(EasyTouchCodec.buildGetSsids(action = 0), ResponseType.SSID, timeoutMs = 4_000L)
         repeat(8) {
+            if (!_state.value.isConnected || activeGatt == null || !linkAlive) return emptyList()
             delay(1_200)
+            if (!_state.value.isConnected || activeGatt == null || !linkAlive) return emptyList()
             val reply = exchangeJson(EasyTouchCodec.buildGetSsids(action = 1), ResponseType.SSID, timeoutMs = 4_000L)
             val parsed = reply?.let { EasyTouchCodec.parseSsidScan(it) }
             if (parsed != null && !parsed.inProgress) {
@@ -842,37 +1151,56 @@ class BleThermostatTransport(
     }
 
     @SuppressLint("MissingPermission")
-    private suspend fun refreshRssiQuietly() {
-        val g = gatt ?: return
-        val deferred = CompletableDeferred<Int>()
-        rssiDeferred = deferred
+    private suspend fun refreshRssiQuietly() = opMutex.withLock {
+        if (!_state.value.isConnected) return@withLock
+        val g = synchronized(gattCloseLock) {
+            activeGatt?.takeIf { linkAlive }
+        } ?: return@withLock
+        val op = TaggedOp<Int>(opTokenGen.incrementAndGet(), g)
+        rssiOp = op
         try {
             if (g.readRemoteRssi()) {
-                val rssi = withTimeoutOrNull(1_000L) { deferred.await() }
+                val rssi = withTimeoutOrNull(1_000L) { op.deferred.await() }
                 if (rssi != null) {
                     lastRssi = rssi
-                    val cur = _state.value
-                    if (cur is BleConnectionState.Connected) {
-                        _state.value = cur.copy(rssi = rssi)
+                    _state.update { cur ->
+                        if (cur is BleConnectionState.Connected && g === activeGatt && linkAlive) {
+                            cur.copy(rssi = rssi)
+                        } else {
+                            cur
+                        }
                     }
                 }
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: Throwable) {
         } finally {
-            rssiDeferred = null
+            if (rssiOp?.token == op.token) rssiOp = null
         }
     }
 
     suspend fun disconnect(reason: String = "manual") = sessionMutex.withLock {
         logger.i(LogCategory.BLE, "Disconnecting BLE cleanly ($reason)")
-        disconnectInternal()
-        _state.value = BleConnectionState.Idle
+        disconnectInternal(targetState = BleConnectionState.Idle)
     }
 
-    private suspend fun disconnectInternal() {
+    private suspend fun disconnectInternal(targetState: BleConnectionState? = null) {
+        // Mark intentional disconnect and transition _state out of Connected BEFORE closing GATT
+        // so async STATE_DISCONNECTED callbacks can NEVER fire handleUnexpectedLinkDrop!
+        synchronized(gattCloseLock) {
+            intentionalDisconnect = true
+            linkAlive = false
+        }
+        if (targetState != null) {
+            _state.value = targetState
+        } else {
+            _state.update { if (it is BleConnectionState.Connected) BleConnectionState.Idle else it }
+        }
         failPendingOperations("Disconnecting")
-        val hadGatt = gatt != null
-        closeGattInternal()
+        val hadGatt = opMutex.withLock {
+            closeGattSafely()
+        }
         if (hadGatt) {
             // Brief Bluetooth stack cooldown prevents Android GATT 133 on rapid reconnects
             delay(350)
@@ -885,5 +1213,10 @@ class BleThermostatTransport(
         val sign = if (offsetHours >= 0) "+" else ""
         val abbr = tz.getDisplayName(false, TimeZone.SHORT).take(3).uppercase()
         return "$abbr$sign$offsetHours"
+    }
+
+    companion object {
+        private const val MAX_NOTIFY_BUFFER_BYTES = 8192
+        private const val NO_RESPONSE_WRITE_TIMEOUT_MS = 800L
     }
 }

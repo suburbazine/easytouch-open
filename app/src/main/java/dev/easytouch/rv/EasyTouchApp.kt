@@ -1,8 +1,15 @@
 package dev.easytouch.rv
 
 import android.app.Application
+import android.bluetooth.BluetoothAdapter
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.util.Log
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
 import dev.easytouch.rv.ble.BleScanner
@@ -50,6 +57,34 @@ class EasyTouchApp : Application() {
     lateinit var arbiter: DualTransportArbiter
         private set
 
+    private val bluetoothStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
+            val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+            when (state) {
+                BluetoothAdapter.STATE_OFF, BluetoothAdapter.STATE_TURNING_OFF -> {
+                    logger.i(LogCategory.BLE, "System Bluetooth state changed: OFF ($state)")
+                    envSensorScanner.onBluetoothStateChanged(enabled = false)
+                    mobAdvertiser.onBluetoothStateChanged(enabled = false)
+                    arbiter.onBluetoothStateChanged()
+                }
+                BluetoothAdapter.STATE_ON -> {
+                    logger.i(LogCategory.BLE, "System Bluetooth state changed: ON")
+                    envSensorScanner.onBluetoothStateChanged(enabled = true)
+                    val prefs = repository.preferences.value
+                    val isAppForeground = ProcessLifecycleOwner.get().lifecycle.currentState
+                        .isAtLeast(Lifecycle.State.STARTED)
+                    if (isAppForeground && (prefs.assignedSensors.isNotEmpty() || prefs.mobConfig.enabled)) {
+                        envSensorScanner.setAssignedSensorMacs(prefs.assignedSensors.map { it.mac })
+                        envSensorScanner.startListening(highDuty = false)
+                    }
+                    mobAdvertiser.onBluetoothStateChanged(enabled = true)
+                    arbiter.onBluetoothStateChanged()
+                }
+            }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         logger = ProtocolLogger(
@@ -71,6 +106,7 @@ class EasyTouchApp : Application() {
         awsClient = MicroAirAwsClient(logger)
         cloudTransport = CloudMqttTransport(logger)
         envSensorScanner = BtEnvSensorScanner(this, bleScanner, logger)
+        envSensorScanner.setAssignedSensorMacs(repository.preferences.value.assignedSensors.map { it.mac })
         mobAdvertiser = MobBleAdvertiser(this, bleScanner, logger)
         alertNotifier = ClimateAlertNotifier(this)
         arbiter = DualTransportArbiter(
@@ -90,10 +126,22 @@ class EasyTouchApp : Application() {
 
         logger.i(LogCategory.APP, "EasyTouch Open initialized (SDK ${android.os.Build.VERSION.SDK_INT})")
 
+        runCatching {
+            ContextCompat.registerReceiver(
+                this,
+                bluetoothStateReceiver,
+                IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED),
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+        }.onFailure {
+            logger.w(LogCategory.BLE, "Could not register Bluetooth state receiver: ${it.message}")
+        }
+
         ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
             override fun onStart(owner: LifecycleOwner) {
                 arbiter.onAppForeground()
                 val prefs = repository.preferences.value
+                envSensorScanner.setAssignedSensorMacs(prefs.assignedSensors.map { it.mac })
                 if (prefs.assignedSensors.isNotEmpty() || prefs.mobConfig.enabled) {
                     envSensorScanner.startListening(highDuty = false)
                 }
@@ -101,11 +149,14 @@ class EasyTouchApp : Application() {
 
             override fun onStop(owner: LifecycleOwner) {
                 arbiter.onAppBackground()
-                // Keep low-power passive listener alive while MOB Primary holds BLE in background
-                // so incoming HANDOFF_REQUEST beacons still wake/notify an AFK Primary operator!
-                val keepMobListening = repository.preferences.value.mobConfig.enabled &&
-                    arbiter.isBleConnectedPrimary()
-                if (!keepMobListening) {
+                // Keep filtered low-power passive listener alive while MOB Primary holds BLE in
+                // background so incoming HANDOFF_REQUEST beacons still wake/notify an AFK operator.
+                val prefs = repository.preferences.value
+                val keepMobListening = prefs.mobConfig.enabled && arbiter.isBleConnectedPrimary()
+                if (keepMobListening) {
+                    envSensorScanner.setAssignedSensorMacs(prefs.assignedSensors.map { it.mac })
+                    envSensorScanner.startListening(highDuty = false)
+                } else {
                     envSensorScanner.stopListening()
                 }
             }

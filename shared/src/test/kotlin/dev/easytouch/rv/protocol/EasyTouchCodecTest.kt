@@ -207,4 +207,70 @@ class EasyTouchCodecTest {
         )
         assertEquals(original, decoded)
     }
+
+    @Test
+    fun `preserves positional indices on malformed arrays, flags invalid indoor temp, and handles case-insensitive PWR`() {
+        // Non-primitive / null entries in PRM and Z_sts must not throw or shift positional indices!
+        val raw = """
+            {
+              "SN": "350000009",
+              "PWR": "off",
+              "PRM": [0, null, 64, 71],
+              "Z_sts": {
+                "0": [68, 74, 72, 68, 72, 50, 0, 128, 128, 128, 2, 0, 255, 64, 0, 32]
+              }
+            }
+        """.trimIndent()
+        val st = EasyTouchCodec.parseStatus(raw)!!
+        assertEquals(false, st.systemPower)
+        assertNull(st.prmFlags)
+        // Positional index 2 and 3 preserved despite PRM[1] == null!
+        assertEquals(64, st.weatherTempF)
+        assertEquals(71, st.faceplateTempF)
+
+        val z0 = st.zones[0]!!
+        assertFalse(z0.hasValidInsideTemp)
+        assertEquals(FaultCode.BAD_INDOOR_SENSOR.code, z0.faultCode)
+
+        // Positional index preservation in FA / SPL when null/object elements appear
+        val cfgRaw = """
+            {"Type":"Response","RT":"Config","CFG":{"Zone":0,"MAV":2103,"SPL":[60,90,null,88],"FA":[0,null,226,{},99]}}
+        """.trimIndent()
+        val cfg = EasyTouchCodec.parseZoneConfig(cfgRaw, expectedZone = 0)!!
+        // SPL had null at index 2 -> falls back to safe defaults rather than shifting 88 into minHeat!
+        assertEquals(EasyTouchConstants.DEFAULT_MIN_HEAT_F, cfg.minHeatF)
+        // FA[2] stays 226 and FA[4] stays 99!
+        assertEquals(226, cfg.fanCapabilities[2])
+        assertEquals(0, cfg.fanCapabilities[3])
+        assertEquals(99, cfg.fanCapabilities[4])
+
+        // buildScheduleToggle omits clockFlags when null, includes updated bit when provided
+        val toggleNoFlags = EasyTouchCodec.buildScheduleToggle(true)
+        assertTrue(toggleNoFlags.contains("\"Schedule\":1"))
+        assertFalse(toggleNoFlags.contains("clockFlags"))
+
+        val toggleWithFlags = EasyTouchCodec.buildScheduleToggle(true, currentClockFlags = 0x05)
+        assertTrue(toggleWithFlags.contains("\"clockFlags\":7"))
+
+        // buildSetSchedule enforces coolSp >= heatSp + 2 deadband
+        val schedJson = EasyTouchCodec.buildSetSchedule(
+            dayIndex = 1,
+            events = listOf(ScheduleEvent(true, 8, 0, heatSp = 74, coolSp = 72, modeNum = 11, zoneMask = 1, fanRaw = 0x80)),
+        )
+        assertTrue("Expected clamped coolSp >= 76 in $schedJson", schedJson.contains("[32,74,76,27,128]"))
+
+        // FanEncoding: mode 13 (GAS_HEAT) maps to gasFan, and mode 8 (AUTO) syncs gasFan in buildFanChanges
+        assertEquals("gasFan", FanEncoding.fanChangeKeyForMode(EasyTouchMode.GAS_HEAT.code))
+        val zGas = z0.copy(modeNum = EasyTouchMode.GAS_HEAT.code, gasFanRaw = 65)
+        assertEquals(65, FanEncoding.fanStatusValueForMode(zGas))
+        val autoCfg = ZoneConfig(
+            zoneId = 0,
+            availableModes = setOf(0, 1, 2, 3, 8),
+            fanCapabilities = listOf(0, 35, 195, 99, 0, 0, 0, 0, 195),
+        )
+        assertEquals(
+            mapOf("autoFan" to 65, "gasFan" to 65),
+            FanEncoding.buildFanChanges(EasyTouchMode.AUTO.code, autoCfg, "350", 65),
+        )
+    }
 }

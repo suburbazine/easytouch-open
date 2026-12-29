@@ -30,6 +30,7 @@ data class AutoHeatDecision(
 class AutoHeatSourceController(
     private val clockMs: () -> Long = { System.currentTimeMillis() },
 ) {
+    private val lock = Any()
     private val lastSwitchMsByZone = mutableMapOf<Int, Long>()
     private val cachedOutdoorByZone = mutableMapOf<Int, Pair<Int, Long>>()
 
@@ -41,7 +42,8 @@ class AutoHeatSourceController(
         furnaceProfile: FurnaceProfile,
         overrideOutdoorTempF: Double? = null,
         outdoorReading: ResolvedOutdoorTemp? = null,
-    ): AutoHeatDecision? {
+        commitDwellImmediately: Boolean = true,
+    ): AutoHeatDecision? = synchronized(lock) {
         if (!cutoffConfig.enabled) return null
         if (!isZoneEligible(zoneConfig)) {
             return AutoHeatDecision(
@@ -67,9 +69,13 @@ class AutoHeatSourceController(
             )
         }
 
-        val outdoor = outdoorReading?.tempF?.roundToInt()
-            ?: overrideOutdoorTempF?.toInt()
-            ?: resolveOutdoorTemp(status, zone, now)
+        // Do NOT fall back to resolveOutdoorTemp() when a ResolvedOutdoorTemp was explicitly provided
+        // (e.g., OatAirflowTracker rejected offline PRM[2] weather and returned tempF = null).
+        val outdoor: Int? = when {
+            outdoorReading != null -> outdoorReading.tempF?.roundToInt()
+            overrideOutdoorTempF != null -> overrideOutdoorTempF.roundToInt()
+            else -> resolveOutdoorTempLocked(status, zone, now)
+        }
         val sourceNote = outdoorReading?.badgeLabel?.takeIf { it.isNotBlank() }?.let { " [$it]" }.orEmpty()
         val cutoff = cutoffConfig.cutoffTempF.coerceIn(20, 60)
         val hyst = cutoffConfig.hysteresisF.coerceIn(1, 8)
@@ -94,11 +100,13 @@ class AutoHeatSourceController(
         }
 
         val heatPumpCode = preferredHeatPumpMode(zoneConfig)
+        val autoElectricCode = preferredAutoElectricHeatMode(zoneConfig)
+        val autoFurnaceCode = EasyTouchMode.AUTO_FURNACE.code.takeIf { it in zoneConfig.availableModes }
         val desiredMode: Int? = when (zone.modeNum) {
             EasyTouchMode.FURNACE.code, EasyTouchMode.HEAT_PUMP.code, EasyTouchMode.HEAT_STRIP.code ->
                 if (target == HeatSourceTarget.FURNACE) EasyTouchMode.FURNACE.code else heatPumpCode
-            EasyTouchMode.AUTO_FURNACE.code, EasyTouchMode.AUTO_HEAT_PUMP.code ->
-                if (target == HeatSourceTarget.FURNACE) EasyTouchMode.AUTO_FURNACE.code else EasyTouchMode.AUTO_HEAT_PUMP.code
+            EasyTouchMode.AUTO_FURNACE.code, EasyTouchMode.AUTO_HEAT_PUMP.code, EasyTouchMode.AUTO_HEAT_STRIP.code ->
+                if (target == HeatSourceTarget.FURNACE) autoFurnaceCode else autoElectricCode
             else -> null // Cool / Off / Fan / Dry -> do nothing
         }
 
@@ -118,7 +126,9 @@ class AutoHeatSourceController(
             )
         }
 
-        lastSwitchMsByZone[zone.zoneId] = now
+        if (commitDwellImmediately) {
+            lastSwitchMsByZone[zone.zoneId] = now
+        }
         return AutoHeatDecision(
             zoneId = zone.zoneId,
             target = target,
@@ -130,8 +140,17 @@ class AutoHeatSourceController(
     fun isZoneEligible(config: ZoneConfig): Boolean =
         EasyTouchMode.FURNACE.code in config.availableModes && preferredHeatPumpMode(config) != null
 
-    fun clearDwell(zoneId: Int) {
+    fun recordSwitchApplied(zoneId: Int) = synchronized(lock) {
+        lastSwitchMsByZone[zoneId] = clockMs()
+    }
+
+    fun clearDwell(zoneId: Int) = synchronized(lock) {
         lastSwitchMsByZone.remove(zoneId)
+    }
+
+    fun reset() = synchronized(lock) {
+        lastSwitchMsByZone.clear()
+        cachedOutdoorByZone.clear()
     }
 
     private fun preferredHeatPumpMode(config: ZoneConfig): Int? = when {
@@ -140,15 +159,21 @@ class AutoHeatSourceController(
         else -> null
     }
 
-    private fun resolveOutdoorTemp(status: ThermostatStatus, zone: ZoneStatus, nowMs: Long): Int? {
+    private fun preferredAutoElectricHeatMode(config: ZoneConfig): Int? = when {
+        EasyTouchMode.AUTO_HEAT_PUMP.code in config.availableModes -> EasyTouchMode.AUTO_HEAT_PUMP.code
+        EasyTouchMode.AUTO_HEAT_STRIP.code in config.availableModes -> EasyTouchMode.AUTO_HEAT_STRIP.code
+        else -> null
+    }
+
+    private fun resolveOutdoorTempLocked(status: ThermostatStatus, zone: ZoneStatus, nowMs: Long): Int? {
         val candidate = zone.outsideTempF?.takeIf { EasyTouchConstants.isValidTempF(it) }
-            ?: status.weatherTempF?.takeIf { EasyTouchConstants.isValidTempF(it) }
+            ?: status.weatherTempF?.takeIf { status.cloudConnected && EasyTouchConstants.isValidTempF(it) }
         if (candidate != null) {
             cachedOutdoorByZone[zone.zoneId] = candidate to nowMs
             return candidate
         }
         val cached = cachedOutdoorByZone[zone.zoneId]
-        if (cached != null && (nowMs - cached.second) <= OUTDOOR_STALE_MS) {
+        if (cached != null && (nowMs - cached.second) in 0L..OUTDOOR_STALE_MS) {
             return cached.first
         }
         return null

@@ -1,11 +1,18 @@
 ﻿package dev.easytouch.rv.sensors
 
 import dev.easytouch.rv.protocol.EasyTouchCodec
+import dev.easytouch.rv.protocol.EasyTouchMode
 import dev.easytouch.rv.protocol.ZoneConfig
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 class BtSensorsAndVirtualControlTest {
 
@@ -290,5 +297,293 @@ class BtSensorsAndVirtualControlTest {
         val outFallback = ctrl.evaluate(zHeating, zCfg, "350", vCfg, emptyList(), exteriorTempF = null)
         assertEquals(VirtualDemandState.STALE_FALLBACK, outFallback.snapshot.demandState)
         assertEquals(60, outFallback.changesToSend["autoHeat_sp"])
+    }
+
+    @Test
+    fun `VirtualZoneController honors systemPower false and clamps coerceIn bounds across mode flips`() {
+        var now = 40_000_000L
+        val ctrl = VirtualZoneController(clockMs = { now })
+        val zCfg = ZoneConfig(
+            zoneId = 0,
+            availableModes = setOf(0, 1, 2, 4, 5, 10, 11),
+            minCoolF = 60,
+            maxCoolF = 90,
+            minHeatF = 55,
+            maxHeatF = 88,
+        )
+        val coolZone = EasyTouchCodec.parseStatus(
+            """{"SN":"350000001","PRM":[0,15,90,74],"Z_sts":{"0":[66,74,72,68,72,50,0,128,128,128,2,0,74,90,0,32]}}""",
+        )!!.zones[0]!!
+        val hotReading = BtSensorReading(
+            mac = "AA:BB:CC:DD:EE:10",
+            advertisedName = "GVH5075_0010",
+            brand = SensorBrand.GOVEE,
+            tempF = 78.0,
+            humidityPercent = 50.0,
+            batteryPercent = 90,
+            rssi = -60,
+            timestampMs = now,
+        )
+
+        // 1. systemPower == false must clear state, return INACTIVE, and emit zero commands
+        val vCfgNormal = ZoneVirtualControlConfig(enabled = true, targetTempF = 72, useEffectiveTemp = false)
+        val outOn = ctrl.evaluate(coolZone, zCfg, "350", vCfgNormal, listOf(hotReading), exteriorTempF = 90.0, systemPower = true)
+        assertEquals(VirtualDemandState.CALLING_COOL, outOn.snapshot.demandState)
+        assertTrue(outOn.changesToSend.isNotEmpty())
+
+        now += 30_000L
+        val outOff = ctrl.evaluate(coolZone, zCfg, "350", vCfgNormal, listOf(hotReading.copy(timestampMs = now)), exteriorTempF = 90.0, systemPower = false)
+        assertEquals(VirtualDemandState.INACTIVE, outOff.snapshot.demandState)
+        assertTrue(outOff.changesToSend.isEmpty())
+
+        // 2. targetTempF = 55 (from heating) with maxWallOffsetF = 4 in COOL mode (minCoolF = 60):
+        // previously safeMin=60, safeMax=59 threw IllegalArgumentException!
+        now += 30_000L
+        val vCfgLowCool = ZoneVirtualControlConfig(enabled = true, targetTempF = 55, maxWallOffsetF = 4, useEffectiveTemp = false)
+        val outClampedCool = ctrl.evaluate(coolZone, zCfg, "350", vCfgLowCool, listOf(hotReading.copy(timestampMs = now)), exteriorTempF = 90.0, systemPower = true)
+        assertNotNull(outClampedCool.snapshot.commandedWallSpF)
+        assertTrue(outClampedCool.snapshot.commandedWallSpF!! in zCfg.minCoolF..zCfg.maxCoolF)
+
+        // 3. targetTempF = 95 with maxWallOffsetF = 4 in HEAT mode (maxHeatF = 88): must never crash!
+        now += 30_000L
+        val heatZone = coolZone.copy(modeNum = EasyTouchMode.FURNACE.code)
+        val vCfgHighHeat = ZoneVirtualControlConfig(enabled = true, targetTempF = 95, maxWallOffsetF = 4, useEffectiveTemp = false)
+        val outClampedHeat = ctrl.evaluate(heatZone, zCfg, "350", vCfgHighHeat, listOf(hotReading.copy(timestampMs = now, tempF = 65.0)), exteriorTempF = 40.0, systemPower = true)
+        assertNotNull(outClampedHeat.snapshot.commandedWallSpF)
+        assertTrue(outClampedHeat.snapshot.commandedWallSpF!! in zCfg.minHeatF..zCfg.maxHeatF)
+    }
+
+    @Test
+    fun `VirtualZoneController direct COOL to HEAT flip does not trigger cooling Min-On for furnace`() {
+        var now = 50_000_000L
+        val ctrl = VirtualZoneController(clockMs = { now })
+        val zCfg = ZoneConfig.fallbackFor(0, "350")
+        val vCfg = ZoneVirtualControlConfig(
+            enabled = true,
+            targetTempF = 72,
+            useEffectiveTemp = false,
+            minCycleOnMinutes = 5,
+            minCycleOffMinutes = 4,
+            mildGapF = 2.0,
+            exteriorHysteresisEnabled = false,
+        )
+        val coolZone = EasyTouchCodec.parseStatus(
+            """{"SN":"350000001","PRM":[0,15,85,74],"Z_sts":{"0":[66,74,72,68,72,50,0,128,128,128,2,0,74,85,0,35]}}""",
+        )!!.zones[0]!!
+
+        // Start actively calling COOL at 75.0F
+        val rWarm = BtSensorReading("AA:BB:CC:DD:EE:11", "Govee", SensorBrand.GOVEE, 75.0, 45.0, batteryPercent = 90, rssi = -60, timestampMs = now)
+        val outCool = ctrl.evaluate(coolZone, zCfg, "350", vCfg, listOf(rWarm), exteriorTempF = 85.0, systemPower = true)
+        assertEquals(VirtualDemandState.CALLING_COOL, outCool.snapshot.demandState)
+
+        // 60s later (< 5 min Min-On), user switches directly to HEAT while room is still warm (73.5F, <3F above target):
+        // MUST NOT hold CALLING_HEAT via cooling's Min-On!
+        now += 60_000L
+        val heatZone = coolZone.copy(modeNum = EasyTouchMode.FURNACE.code)
+        val outHeat = ctrl.evaluate(heatZone, zCfg, "350", vCfg, listOf(rWarm.copy(tempF = 73.5, timestampMs = now)), exteriorTempF = 85.0, systemPower = true)
+        assertEquals(VirtualDemandState.SATISFIED, outHeat.snapshot.demandState)
+        assertFalse(outHeat.snapshot.summary.contains("Min-On"))
+    }
+
+    @Test
+    fun `VirtualZoneController foreground warmup ignores stale pre-background readings and rate-limits STALE_FALLBACK`() {
+        var now = 60_000_000L
+        val ctrl = VirtualZoneController(clockMs = { now })
+        val zCfg = ZoneConfig.fallbackFor(0, "350")
+        val vCfg = ZoneVirtualControlConfig(enabled = true, targetAutoHeatF = 60, targetAutoCoolF = 67, useEffectiveTemp = false)
+        val zHeating = EasyTouchCodec.parseStatus(
+            """{"SN":"350000001","PRM":[0,12,59,68],"Z_sts":{"0":[64,67,66,62,72,45,0,67,67,67,11,67,61,30,0,60]}}""",
+        )!!.zones[0]!!
+        val oldReading = BtSensorReading("AA:BB:CC:DD:EE:12", "Aranet4", SensorBrand.ARANET4, 58.0, 45.0, batteryPercent = 90, rssi = -60, timestampMs = now)
+
+        // Active before backgrounding -> clears initial cold-launch warmup
+        val preBg = ctrl.evaluate(zHeating, zCfg, "350", vCfg, listOf(oldReading), exteriorTempF = 30.0, systemPower = true)
+        assertEquals(VirtualDemandState.CALLING_HEAT, preBg.snapshot.demandState)
+
+        // App backgrounded 10 minutes (> 5 min stale timeout), then foregrounded -> markWarmupStart()
+        now += 10 * 60_000L
+        ctrl.markWarmupStart()
+
+        // 5s after foregrounding, scanner still holds stale pre-background reading (zoneReadings is NON-EMPTY):
+        // MUST hold wall SP untouched during 60s foreground warmup!
+        now += 5_000L
+        val inGrace = ctrl.evaluate(zHeating, zCfg, "350", vCfg, listOf(oldReading), exteriorTempF = 30.0, systemPower = true)
+        assertEquals(VirtualDemandState.INACTIVE, inGrace.snapshot.demandState)
+        assertTrue("Foreground warmup must ignore stale cached reading and hold wall SP", inGrace.changesToSend.isEmpty())
+
+        // 65s after foregrounding with still no new reading -> enters STALE_FALLBACK and sends restore ONCE
+        now += 60_000L
+        val fallback1 = ctrl.evaluate(zHeating, zCfg, "350", vCfg, listOf(oldReading), exteriorTempF = 30.0, systemPower = true)
+        assertEquals(VirtualDemandState.STALE_FALLBACK, fallback1.snapshot.demandState)
+        assertEquals(60, fallback1.changesToSend["autoHeat_sp"])
+
+        // 5s later (< 20s MIN_CMD_INTERVAL_MS) -> STALE_FALLBACK rate-limits commands instead of spamming!
+        now += 5_000L
+        val fallback2 = ctrl.evaluate(zHeating, zCfg, "350", vCfg, listOf(oldReading), exteriorTempF = 30.0, systemPower = true)
+        assertEquals(VirtualDemandState.STALE_FALLBACK, fallback2.snapshot.demandState)
+        assertTrue("STALE_FALLBACK must rate-limit repeated restore writes", fallback2.changesToSend.isEmpty())
+    }
+
+    @Test
+    fun `VirtualZoneController AUTO mode guards opposite band, enforces deadband, and uses buildFanChanges`() {
+        var now = 70_000_000L
+        val ctrl = VirtualZoneController(clockMs = { now })
+        val zCfg = ZoneConfig(
+            zoneId = 0,
+            availableModes = setOf(0, 1, 2, 4, 5, 10, 11),
+            minCoolF = 60,
+            maxCoolF = 90,
+            minHeatF = 55,
+            maxHeatF = 90,
+            fanCapabilities = listOf(16, 35, 195, 99, 99, 195, 17, 195, 195, 195, 195, 195),
+        )
+        val vCfg = ZoneVirtualControlConfig(
+            enabled = true,
+            targetAutoHeatF = 68,
+            targetAutoCoolF = 74,
+            useEffectiveTemp = false,
+            dynamicCoolingFan = true,
+            exteriorHysteresisEnabled = false,
+            mildGapF = 2.0,
+            maxWallOffsetF = 6,
+            minCycleOnMinutes = 5,
+        )
+        val autoZone = EasyTouchCodec.parseStatus(
+            """{"SN":"350000001","PRM":[0,15,90,73],"Z_sts":{"0":[68,74,74,68,72,50,0,128,128,128,11,128,73,90,0,32]}}""",
+        )!!.zones[0]!!
+
+        // 1. Hot BT sensor (78.5F) in AUTO_FURNACE (11): calls cool AND syncs BOTH autoFan & gasFan via buildFanChanges!
+        val rHot = BtSensorReading("AA:BB:CC:DD:EE:13", "Govee", SensorBrand.GOVEE, 78.5, 50.0, batteryPercent = 95, rssi = -55, timestampMs = now)
+        val outCool = ctrl.evaluate(autoZone, zCfg, "350", vCfg, listOf(rHot), exteriorTempF = 90.0, systemPower = true, autoModeDeadbandF = 4)
+        assertEquals(VirtualDemandState.CALLING_COOL, outCool.snapshot.demandState)
+        assertEquals(67, outCool.changesToSend["autoFan"])
+        assertEquals(67, outCool.changesToSend["gasFan"])
+
+        // 2. 6 min later, BT sensor satisfied at 71.0F, but hallway wall is cold at 64F (autoHeatSp=68):
+        // Controller MUST release COOLING band and guard opposite autoHeat_sp so cold wall cannot fire furnace!
+        now += 6 * 60_000L
+        val coldWallZone = autoZone.copy(insideTempF = 64, autoHeatSp = 68, autoCoolSp = 74)
+        val outSatisfied = ctrl.evaluate(coldWallZone, zCfg, "350", vCfg, listOf(rHot.copy(tempF = 71.0, timestampMs = now)), exteriorTempF = 70.0, systemPower = true, autoModeDeadbandF = 4)
+        assertEquals(VirtualDemandState.SATISFIED, outSatisfied.snapshot.demandState)
+        val guardedHeatSp = outSatisfied.changesToSend["autoHeat_sp"] as? Int
+        assertNotNull("Opposite autoHeat_sp must be guarded against cold wall drift", guardedHeatSp)
+        assertTrue("Guarded autoHeat_sp ($guardedHeatSp) must be <= 62 to prevent false furnace start", guardedHeatSp!! <= 62)
+
+        // 3. buildRestoreTargetChanges clamps bounds and enforces autoModeDeadbandF
+        val badRestoreCfg = vCfg.copy(targetAutoHeatF = 73, targetAutoCoolF = 72)
+        val restored = ctrl.buildRestoreTargetChanges(coldWallZone.copy(autoHeatSp = 60, autoCoolSp = 80), badRestoreCfg, zCfg, autoModeDeadbandF = 4)
+        val rHeat = restored["autoHeat_sp"] as Int
+        val rCool = restored["autoCool_sp"] as Int
+        assertTrue("Restored AUTO deadband violated: cool=$rCool heat=$rHeat", rCool - rHeat >= 4)
+    }
+
+    @Test
+    fun `ZoneDriftMonitor isolates multi-zone dismissals, uses lastOrNull for runaway, and checks AUTO drift`() {
+        var now = 80_000_000L
+        val monitor = ZoneDriftMonitor(clockMs = { now })
+        val cfg = DriftAlertConfig(
+            enabled = true,
+            maxDriftFromTargetF = 5.0,
+            runawaySlopeWindowMinutes = 15,
+            minRunawayDeltaF = 1.5,
+        )
+        val z0Cool = EasyTouchCodec.parseStatus(
+            """{"SN":"350000001","PRM":[0,15,95,78],"Z_sts":{"0":[68,74,72,68,72,50,0,128,128,128,2,0,78,95,0,32]}}""",
+        )!!.zones[0]!!
+        val z1Cool = z0Cool.copy(zoneId = 1)
+
+        // Both Zone 0 and Zone 1 have excessive drift (+6F over 72F target)
+        val a0Initial = monitor.evaluateZone(z0Cool, "Living", true, 78.0, 50.0, targetTempF = 72.0, sensorStale = false, config = cfg)
+        val a1Initial = monitor.evaluateZone(z1Cool, "Bedroom", true, 78.0, 50.0, targetTempF = 72.0, sensorStale = false, config = cfg)
+        assertTrue(a0Initial.any { it.id == "drift_0" })
+        assertTrue(a1Initial.any { it.id == "drift_1" })
+
+        // Dismiss Zone 0's alert; evaluating Zone 1 MUST NOT wipe Zone 0's dismissal!
+        monitor.dismiss("drift_0")
+        val a1After = monitor.evaluateZone(z1Cool, "Bedroom", true, 78.0, 50.0, targetTempF = 72.0, sensorStale = false, config = cfg)
+        assertTrue(a1After.any { it.id == "drift_1" })
+        val a0After = monitor.evaluateZone(z0Cool, "Living", true, 78.0, 50.0, targetTempF = 72.0, sensorStale = false, config = cfg)
+        assertFalse("Zone 1 poll must not wipe Zone 0 dismissed alert", a0After.any { it.id == "drift_0" })
+
+        // Thermal runaway with lastOrNull: 30m-old STANDBY sample at deque head must NOT mask 16m of rising COOLING temp!
+        val z2Standby = z0Cool.copy(zoneId = 2, activityRaw = 32)
+        val z2Cooling = z0Cool.copy(zoneId = 2, activityRaw = 35)
+        monitor.evaluateZone(z2Standby, "Garage", true, 74.0, 50.0, targetTempF = 72.0, sensorStale = false, config = cfg)
+        now += 10 * 60_000L
+        monitor.evaluateZone(z2Cooling, "Garage", true, 74.0, 50.0, targetTempF = 72.0, sensorStale = false, config = cfg)
+        now += 8 * 60_000L
+        monitor.evaluateZone(z2Cooling, "Garage", true, 75.0, 50.0, targetTempF = 72.0, sensorStale = false, config = cfg)
+        now += 8 * 60_000L
+        val runawayAlerts = monitor.evaluateZone(z2Cooling, "Garage", true, 76.2, 50.0, targetTempF = 72.0, sensorStale = false, config = cfg)
+        assertTrue("Thermal runaway must use lastOrNull baseline and fire after 15m of cooling loss", runawayAlerts.any { it.kind == DriftAlertKind.THERMAL_RUNAWAY })
+
+        // AUTO mode drift check with targetAutoHeatF / targetAutoCoolF
+        val z3Auto = z0Cool.copy(zoneId = 3, modeNum = EasyTouchMode.AUTO_HEAT_PUMP.code, autoHeatSp = 68, autoCoolSp = 74)
+        val autoHigh = monitor.evaluateZone(z3Auto, "Bunk", true, 80.0, 50.0, targetTempF = null, sensorStale = false, config = cfg, targetAutoHeatF = 68.0, targetAutoCoolF = 74.0)
+        assertTrue(autoHigh.any { it.kind == DriftAlertKind.EXCESSIVE_DRIFT })
+        val autoLow = monitor.evaluateZone(z3Auto, "Bunk", true, 62.0, 50.0, targetTempF = null, sensorStale = false, config = cfg, targetAutoHeatF = 68.0, targetAutoCoolF = 74.0)
+        assertTrue(autoLow.any { it.kind == DriftAlertKind.EXCESSIVE_DRIFT })
+        val autoOk = monitor.evaluateZone(z3Auto, "Bunk", true, 71.0, 50.0, targetTempF = null, sensorStale = false, config = cfg, targetAutoHeatF = 68.0, targetAutoCoolF = 74.0)
+        assertFalse(autoOk.any { it.kind == DriftAlertKind.EXCESSIVE_DRIFT })
+    }
+
+    @Test
+    fun `VirtualZoneController and ZoneDriftMonitor survive multi-threaded concurrent stress without exceptions`() {
+        val vCtrl = VirtualZoneController()
+        val drift = ZoneDriftMonitor()
+        val zCfg = ZoneConfig.fallbackFor(0, "350")
+        val vCfg = ZoneVirtualControlConfig(enabled = true, targetTempF = 72, targetAutoHeatF = 68, targetAutoCoolF = 74)
+        val dCfg = DriftAlertConfig(enabled = true)
+        val baseZone = EasyTouchCodec.parseStatus(
+            """{"SN":"350000001","PRM":[0,15,90,74],"Z_sts":{"0":[68,74,72,68,72,50,0,128,128,128,11,67,74,90,0,35]}}""",
+        )!!.zones[0]!!
+
+        val pool = Executors.newFixedThreadPool(6)
+        val failure = AtomicReference<Throwable?>(null)
+        val latch = CountDownLatch(6)
+        try {
+            for (t in 0 until 6) {
+                pool.submit {
+                    try {
+                        for (i in 0 until 150) {
+                            val now = System.currentTimeMillis()
+                            val zId = i % 3
+                            val z = baseZone.copy(zoneId = zId, insideTempF = 68 + (i % 10))
+                            val reading = BtSensorReading(
+                                mac = "AA:BB:CC:DD:EE:0$zId",
+                                advertisedName = "Sensor$zId",
+                                brand = SensorBrand.GOVEE,
+                                tempF = 66.0 + (i % 15),
+                                humidityPercent = 55.0,
+                                batteryPercent = 90,
+                                rssi = -65,
+                                timestampMs = now - 1_000L,
+                            )
+                            when (t % 3) {
+                                0 -> vCtrl.evaluate(z, zCfg, "350", vCfg, listOf(reading), exteriorTempF = 88.0, systemPower = (i % 7 != 0))
+                                1 -> {
+                                    if (i % 10 == 0) vCtrl.markWarmupStart()
+                                    if (i % 25 == 0) vCtrl.reset(zId)
+                                    drift.evaluateZone(z, "Z$zId", true, 65.0 + (i % 20), 60.0, targetTempF = 72.0, sensorStale = false, config = dCfg, targetAutoHeatF = 68.0, targetAutoCoolF = 74.0)
+                                }
+                                else -> {
+                                    drift.dismiss("drift_$zId")
+                                    if (i % 30 == 0) drift.reset()
+                                    vCtrl.evaluate(z, zCfg, "350", vCfg, emptyList(), exteriorTempF = null, systemPower = true)
+                                }
+                            }
+                        }
+                    } catch (err: Throwable) {
+                        failure.compareAndSet(null, err)
+                    } finally {
+                        latch.countDown()
+                    }
+                }
+            }
+            assertTrue("Multi-threaded stress test timed out", latch.await(15, TimeUnit.SECONDS))
+            assertNull("Unexpected concurrent exception: ${failure.get()}", failure.get())
+        } finally {
+            pool.shutdownNow()
+        }
     }
 }

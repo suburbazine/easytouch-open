@@ -44,6 +44,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -51,8 +52,13 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 enum class DesktopActiveTransport(val label: String) {
     NONE("Offline"),
@@ -76,6 +82,13 @@ class DesktopController(
     private val oatTracker = OatAirflowTracker()
     private val oatSweepCoordinator = OatFanSweepCoordinator()
 
+    private val reconnectMutex = Mutex()
+    private val evalMutex = Mutex()
+    private val evalPending = AtomicBoolean(false)
+    private val dismissedAlertIds = ConcurrentHashMap.newKeySet<String>()
+
+    @Volatile private var activeCloudTopic: String? = null
+
     val thermostats: StateFlow<List<SavedThermostat>> = storage.thermostats
     val preferences: StateFlow<AppPreferences> = storage.preferences
     val cloudState: StateFlow<CloudConnectionState> = cloudTransport.state
@@ -87,6 +100,9 @@ class DesktopController(
     val mobPrimaryPeer: StateFlow<MobPeerInfo?> = bleBridge.mobPrimaryPeer
     val cycleTelemetry: StateFlow<Map<Int, ZoneCycleTelemetry>> = cycleTracker.telemetry
     val logs: StateFlow<List<ProtocolLogEntry>> = logger.entries
+
+    private val _cloudSignedInEmail = MutableStateFlow<String?>(storage.getCloudCredentials()?.email)
+    val cloudSignedInEmail: StateFlow<String?> = _cloudSignedInEmail.asStateFlow()
 
     private val _activeTransport = MutableStateFlow(DesktopActiveTransport.NONE)
     val activeTransport: StateFlow<DesktopActiveTransport> = _activeTransport.asStateFlow()
@@ -144,8 +160,22 @@ class DesktopController(
     private var sensorLoopJob: Job? = null
 
     fun start() {
+        storage.onError = { msg -> logger.e(LogCategory.APP, msg) }
         logger.i(LogCategory.APP, "EasyTouch Open Desktop initialized (${System.getProperty("os.name")})")
-        cloudTransport.onAsyncStatusReceived = { st -> onNewStatus(st) }
+        _cloudSignedInEmail.value = storage.getCloudCredentials()?.email
+        cloudTransport.onAsyncStatusReceived = { st ->
+            val active = storage.activeThermostat()
+            val pref = preferences.value.transportPreference
+            if (active != null &&
+                !active.cloudTopic.isNullOrBlank() &&
+                active.cloudTopic == activeCloudTopic &&
+                pref != TransportPreference.BLE_ONLY &&
+                _activeTransport.value == DesktopActiveTransport.CLOUD
+            ) {
+                onNewStatus(st, expectedDeviceId = active.id)
+                requestEvaluateSmartFeatures()
+            }
+        }
         bleBridge.startIfAvailable()
 
         storage.activeThermostat()?.let { active ->
@@ -171,137 +201,265 @@ class DesktopController(
         _bannerMessage.value = null
     }
 
-    fun cloudAccountEmail(): String? = storage.getCloudCredentials()?.email
+    fun cloudAccountEmail(): String? = _cloudSignedInEmail.value
+
+    private fun currentEffectiveStatus(): ThermostatStatus? =
+        coalescer.applyOptimisticOverlay(_rawStatus.value)
+
+    private fun resetPerThermostatUiState(dev: SavedThermostat?) {
+        coalescer.cancelAll()
+        _rawStatus.value = dev?.lastStatus
+        _zoneConfigs.value = dev?.cachedConfigs.orEmpty()
+        _extraDataByZone.value = emptyMap()
+        _autoHeatDecisions.value = emptyMap()
+        _virtualSnapshots.value = emptyMap()
+        _activeAlerts.value = emptyList()
+        _zoneOatSnapshots.value = emptyMap()
+        _resolvedOutdoorByZone.value = emptyMap()
+        dismissedAlertIds.clear()
+        cycleTracker.reset()
+        oatTracker.reset()
+        oatSweepCoordinator.reset()
+    }
 
     fun selectThermostat(id: String) {
         storage.updatePreferences { it.copy(activeThermostatId = id, activeZoneId = 0) }
         val dev = storage.activeThermostat()
-        _rawStatus.value = dev?.lastStatus
-        _zoneConfigs.value = dev?.cachedConfigs.orEmpty()
-        _extraDataByZone.value = emptyMap()
-        cycleTracker.reset()
-        virtualZoneController.reset()
-        driftMonitor.reset()
-        connectActiveThermostat()
+        resetPerThermostatUiState(dev)
+        connectActiveThermostat(resetSmartControllers = true)
     }
 
     fun selectZone(zoneId: Int) {
         storage.updatePreferences { it.copy(activeZoneId = zoneId) }
     }
 
-    fun connectActiveThermostat() {
-        connectionJob?.cancel()
-        val dev = storage.activeThermostat() ?: run {
-            _activeTransport.value = DesktopActiveTransport.NONE
-            return
+    fun connectActiveThermostat(
+        forceBleReconnect: Boolean = false,
+        resetSmartControllers: Boolean = false,
+    ) {
+        scope.launch(Dispatchers.IO) {
+            reconnectActiveThermostatLocked(
+                forceBleReconnect = forceBleReconnect,
+                resetSmartControllers = resetSmartControllers,
+            )
         }
-        connectionJob = scope.launch(Dispatchers.IO) {
-            // Brief grace wait on launch if BLE bridge is still probing Python/bleak
-            var waitChecks = 0
-            while (bleAvailability.value is DesktopBleAvailability.Checking && waitChecks < 15) {
-                delay(200L)
-                waitChecks++
+    }
+
+    private suspend fun reconnectActiveThermostatLocked(
+        forceBleReconnect: Boolean,
+        resetSmartControllers: Boolean,
+    ) {
+        reconnectMutex.withLock {
+            // Cancel pending edits and wait for any previous supervisor loop to fully stop
+            coalescer.cancelAll()
+            val prevJob = connectionJob
+            connectionJob = null
+            prevJob?.cancelAndJoin()
+
+            if (resetSmartControllers) {
+                evalMutex.withLock {
+                    autoHeatController.reset()
+                    virtualZoneController.reset()
+                    driftMonitor.reset()
+                    oatTracker.reset()
+                    oatSweepCoordinator.reset()
+                }
             }
 
-            while (isActive) {
-                val currentDev = storage.activeThermostat() ?: break
-                if (currentDev.id != dev.id) break
-                val pref = preferences.value.transportPreference
+            val dev = storage.activeThermostat()
+            val pref = preferences.value.transportPreference
 
-                val bleReady = bleAvailability.value is DesktopBleAvailability.Ready &&
-                    !currentDev.bleMac.isNullOrBlank() &&
-                    pref != TransportPreference.CLOUD_ONLY
+            if (dev == null) {
+                if (bleBridge.connected.value || bleBridge.connectedMac != null) {
+                    bleBridge.disconnect()
+                }
+                if (activeCloudTopic != null || cloudTransport.state.value !is CloudConnectionState.Disconnected) {
+                    cloudTransport.disconnect()
+                    activeCloudTopic = null
+                }
+                _activeTransport.value = DesktopActiveTransport.NONE
+                return@withLock
+            }
 
-                var usedBle = false
-                if (bleReady) {
-                    if (!bleBridge.connected.value) {
-                        val mac = currentDev.bleMac!!
-                        val passcode = storage.getBlePasscode(mac)
-                        logger.i(LogCategory.ARBITER, "Trying Desktop BLE connect to $mac")
-                        val ok = bleBridge.connect(
-                            mac = mac,
-                            passcode = passcode,
-                            preferNoResponse = currentDev.preferNoResponseWrite,
-                            prefix = currentDev.modelPrefix,
-                        )
-                        if (ok) {
-                            _activeTransport.value = DesktopActiveTransport.BLE
-                            usedBle = true
-                            fetchConfigsViaBle(currentDev)
-                        } else if (bleBridge.authFailed.value) {
-                            showBanner("BLE passcode rejected — update passcode in Devices tab.")
+            val targetMac = dev.bleMac?.uppercase()
+            val currentBleMac = bleBridge.connectedMac?.uppercase()
+            val bleDisallowed = pref == TransportPreference.CLOUD_ONLY || targetMac.isNullOrBlank()
+            val bleMacChanged = currentBleMac != null && currentBleMac != targetMac
+            if (bleDisallowed || bleMacChanged || forceBleReconnect) {
+                if (bleBridge.connected.value || currentBleMac != null) {
+                    bleBridge.disconnect()
+                }
+            }
+
+            val targetTopic = dev.cloudTopic
+            val creds = storage.getCloudCredentials()
+            val cloudDisallowed = pref == TransportPreference.BLE_ONLY || targetTopic.isNullOrBlank() || creds == null
+            val cloudTopicChanged = activeCloudTopic != null && activeCloudTopic != targetTopic
+            if (cloudDisallowed || cloudTopicChanged) {
+                cloudTransport.disconnect()
+                activeCloudTopic = null
+            }
+
+            if (_activeTransport.value == DesktopActiveTransport.BLE && !bleBridge.connected.value) {
+                _activeTransport.value = DesktopActiveTransport.NONE
+            }
+            if (_activeTransport.value == DesktopActiveTransport.CLOUD && activeCloudTopic == null) {
+                _activeTransport.value = DesktopActiveTransport.NONE
+            }
+
+            connectionJob = scope.launch(Dispatchers.IO) {
+                runConnectionSupervisor(dev.id)
+            }
+        }
+    }
+
+    private suspend fun CoroutineScope.runConnectionSupervisor(expectedDevId: String) {
+        // Brief grace wait on launch if BLE bridge is still probing Python/bleak
+        var waitChecks = 0
+        while (isActive && bleAvailability.value is DesktopBleAvailability.Checking && waitChecks < 15) {
+            delay(200L)
+            waitChecks++
+        }
+
+        while (isActive) {
+            val currentDev = storage.activeThermostat() ?: break
+            if (currentDev.id != expectedDevId) break
+            val pref = preferences.value.transportPreference
+            val targetMac = currentDev.bleMac?.uppercase()
+
+            val bleReady = bleAvailability.value is DesktopBleAvailability.Ready &&
+                !targetMac.isNullOrBlank() &&
+                pref != TransportPreference.CLOUD_ONLY
+
+            if (!bleReady && (bleBridge.connected.value || bleBridge.connectedMac != null)) {
+                bleBridge.disconnect()
+            }
+
+            var usedBle = false
+            if (bleReady && targetMac != null) {
+                if (bleBridge.connected.value && bleBridge.connectedMac?.uppercase() != targetMac) {
+                    bleBridge.disconnect()
+                }
+                if (!bleBridge.connected.value) {
+                    val mac = targetMac
+                    val passcode = storage.getBlePasscode(mac)
+                    logger.i(LogCategory.ARBITER, "Trying Desktop BLE connect to $mac")
+                    val ok = bleBridge.connect(
+                        mac = mac,
+                        passcode = passcode,
+                        preferNoResponse = currentDev.preferNoResponseWrite,
+                        prefix = currentDev.modelPrefix,
+                    )
+                    if (ok) {
+                        // Release cloud MQTT connection whenever local BLE takes over (AUTO mode)
+                        if (activeCloudTopic != null || cloudTransport.state.value !is CloudConnectionState.Disconnected) {
+                            cloudTransport.disconnect()
+                            activeCloudTopic = null
                         }
-                    } else {
                         _activeTransport.value = DesktopActiveTransport.BLE
                         usedBle = true
+                        fetchConfigsViaBle(currentDev)
+                    } else if (bleBridge.authFailed.value) {
+                        showBanner("BLE passcode rejected — update passcode in Devices tab.")
                     }
+                } else {
+                    if (activeCloudTopic != null || cloudTransport.state.value !is CloudConnectionState.Disconnected) {
+                        cloudTransport.disconnect()
+                        activeCloudTopic = null
+                    }
+                    _activeTransport.value = DesktopActiveTransport.BLE
+                    usedBle = true
+                }
 
-                    if (usedBle) {
-                        val st = bleBridge.fetchStatus(storage.getCloudCredentials()?.canonicalEmail)
-                        if (st != null) {
-                            onNewStatus(st)
-                            evaluateSmartFeatures()
-                        } else {
-                            bleBridge.disconnect()
-                            usedBle = false
+                if (usedBle) {
+                    val st = bleBridge.fetchStatus(storage.getCloudCredentials()?.canonicalEmail)
+                    if (st != null) {
+                        onNewStatus(st, expectedDeviceId = expectedDevId)
+                        evaluateSmartFeatures()
+                    } else {
+                        bleBridge.disconnect()
+                        usedBle = false
+                        if (_activeTransport.value == DesktopActiveTransport.BLE) {
+                            _activeTransport.value = DesktopActiveTransport.NONE
                         }
                     }
                 }
+            }
 
-                if (!usedBle && pref != TransportPreference.BLE_ONLY) {
-                    val creds = storage.getCloudCredentials()
-                    val topic = currentDev.cloudTopic
-                    if (creds != null && !topic.isNullOrBlank()) {
-                        val ok = cloudTransport.connect(
-                            certPem = creds.certPem,
-                            keyPem = creds.keyPem,
-                            topic = topic,
-                            canonicalEmail = creds.canonicalEmail,
-                            knownModelPrefix = currentDev.modelPrefix,
-                        )
-                        if (ok) {
-                            _activeTransport.value = DesktopActiveTransport.CLOUD
-                            if (_zoneConfigs.value.isEmpty()) {
-                                val cfgs = cloudTransport.fetchZoneConfigs()
-                                if (cfgs.isNotEmpty()) {
-                                    _zoneConfigs.value = cfgs
-                                    storage.updateThermostat(currentDev.id) { it.copy(cachedConfigs = cfgs) }
-                                }
+            if (!usedBle && pref != TransportPreference.BLE_ONLY) {
+                val creds = storage.getCloudCredentials()
+                val topic = currentDev.cloudTopic
+                if (creds != null && !topic.isNullOrBlank()) {
+                    val ok = cloudTransport.connect(
+                        certPem = creds.certPem,
+                        keyPem = creds.keyPem,
+                        topic = topic,
+                        canonicalEmail = creds.canonicalEmail,
+                        knownModelPrefix = currentDev.modelPrefix,
+                    )
+                    if (ok) {
+                        activeCloudTopic = topic
+                        _activeTransport.value = DesktopActiveTransport.CLOUD
+                        if (_zoneConfigs.value.isEmpty()) {
+                            val cfgs = cloudTransport.fetchZoneConfigs()
+                            if (cfgs.isNotEmpty() && storage.activeThermostat()?.id == expectedDevId) {
+                                _zoneConfigs.value = cfgs
+                                storage.updateThermostat(currentDev.id) { it.copy(cachedConfigs = cfgs) }
                             }
-                            val st = cloudTransport.fetchStatus()
-                            if (st != null) {
-                                onNewStatus(st)
-                                evaluateSmartFeatures()
-                            }
-                        } else {
-                            _activeTransport.value = DesktopActiveTransport.NONE
+                        }
+                        val st = cloudTransport.fetchStatus()
+                        if (st != null) {
+                            onNewStatus(st, expectedDeviceId = expectedDevId)
+                            evaluateSmartFeatures()
                         }
                     } else {
                         _activeTransport.value = DesktopActiveTransport.NONE
                     }
+                } else {
+                    if (activeCloudTopic != null) {
+                        cloudTransport.disconnect()
+                        activeCloudTopic = null
+                    }
+                    _activeTransport.value = DesktopActiveTransport.NONE
                 }
-
-                val intervalSec = when (_activeTransport.value) {
-                    DesktopActiveTransport.BLE -> preferences.value.blePollSeconds.coerceIn(3, 60)
-                    DesktopActiveTransport.CLOUD -> preferences.value.cloudPollSeconds.coerceIn(10, 120)
-                    DesktopActiveTransport.NONE -> 10
+            } else if (!usedBle && pref == TransportPreference.BLE_ONLY) {
+                if (activeCloudTopic != null) {
+                    cloudTransport.disconnect()
+                    activeCloudTopic = null
                 }
-                delay(intervalSec * 1_000L)
+                _activeTransport.value = DesktopActiveTransport.NONE
             }
+
+            val intervalSec = when (_activeTransport.value) {
+                DesktopActiveTransport.BLE -> preferences.value.blePollSeconds.coerceIn(3, 60)
+                DesktopActiveTransport.CLOUD -> preferences.value.cloudPollSeconds.coerceIn(10, 120)
+                DesktopActiveTransport.NONE -> 10
+            }
+            delay(intervalSec * 1_000L)
         }
     }
 
     private suspend fun fetchConfigsViaBle(dev: SavedThermostat) {
         if (_zoneConfigs.value.isNotEmpty()) return
         val cfgs = bleBridge.fetchZoneConfigs()
-        if (cfgs.isNotEmpty()) {
+        if (cfgs.isNotEmpty() && storage.activeThermostat()?.id == dev.id) {
             _zoneConfigs.value = cfgs
             storage.updateThermostat(dev.id) { it.copy(cachedConfigs = cfgs) }
         }
     }
 
-    private fun onNewStatus(st: ThermostatStatus) {
-        if (coalescer.shouldIgnoreStaleStatus()) return
+    private fun onNewStatus(
+        st: ThermostatStatus,
+        forceBypassSettle: Boolean = false,
+        expectedDeviceId: String? = null,
+    ) {
+        if (!forceBypassSettle && coalescer.shouldIgnoreStaleStatus()) return
+        val active = storage.activeThermostat() ?: return
+        if (expectedDeviceId != null && active.id != expectedDeviceId) return
+        if (active.serial.isNotBlank() && st.serial.isNotBlank() && !active.serial.equals(st.serial, ignoreCase = true)) {
+            logger.w(LogCategory.ARBITER, "Ignoring status for SN ${st.serial} while active device is SN ${active.serial}")
+            return
+        }
         _rawStatus.value = st
         cycleTracker.record(st)
         _zoneOatSnapshots.value = oatTracker.recordStatus(
@@ -310,31 +468,39 @@ class DesktopController(
             activeSweepZoneId = oatSweepCoordinator.activeZoneId,
             activeSweepRemainingSec = oatSweepCoordinator.remainingSeconds(),
         )
-        storage.activeThermostat()?.let { active ->
-            storage.updateThermostat(active.id) {
-                it.copy(
-                    serial = st.serial.ifBlank { it.serial },
-                    modelPrefix = st.modelPrefix.ifBlank { it.modelPrefix },
-                    lastStatus = st,
-                )
-            }
+        storage.updateThermostat(active.id) {
+            it.copy(
+                serial = st.serial.ifBlank { it.serial },
+                modelPrefix = st.modelPrefix.ifBlank { it.modelPrefix },
+                lastStatus = st,
+            )
         }
     }
 
     private suspend fun dispatchChangeJson(json: String): Boolean {
+        val expectedId = storage.activeThermostat()?.id
         return when (_activeTransport.value) {
             DesktopActiveTransport.BLE -> {
                 val ok = bleBridge.sendChangeJson(json)
                 if (ok) {
-                    delay(400L)
-                    bleBridge.fetchStatus(storage.getCloudCredentials()?.canonicalEmail)?.let {
-                        _rawStatus.value = it
-                        cycleTracker.record(it)
+                    delay(1_400L)
+                    bleBridge.fetchStatus(storage.getCloudCredentials()?.canonicalEmail)?.let { st ->
+                        onNewStatus(st, forceBypassSettle = true, expectedDeviceId = expectedId)
                     }
                 }
                 ok
             }
-            DesktopActiveTransport.CLOUD -> cloudTransport.sendChangeJson(json)
+            DesktopActiveTransport.CLOUD -> {
+                val beforeMs = _rawStatus.value?.receivedAtMs ?: 0L
+                val ok = cloudTransport.sendChangeJson(json)
+                if (ok && (_rawStatus.value?.receivedAtMs ?: 0L) <= beforeMs) {
+                    delay(200L)
+                    cloudTransport.fetchStatus(timeoutMs = 8_000L)?.let { st ->
+                        onNewStatus(st, forceBypassSettle = true, expectedDeviceId = expectedId)
+                    }
+                }
+                ok
+            }
             DesktopActiveTransport.NONE -> {
                 showBanner("Thermostat offline — sign in to Cloud or connect BLE in Devices.")
                 false
@@ -350,40 +516,88 @@ class DesktopController(
     fun setSystemPower(on: Boolean) = enqueueChange(0, mapOf("power" to if (on) 1 else 0), immediate = true)
     fun setAwayMode(away: Boolean) = enqueueChange(0, mapOf("hA" to if (away) 1 else 0), immediate = true)
     fun setScheduleEnabled(enabled: Boolean) {
-        scope.launch(Dispatchers.IO) {
-            dispatchChangeJson(EasyTouchCodec.buildScheduleToggle(enabled))
-        }
+        enqueueChange(0, mapOf("Schedule" to if (enabled) 1 else 0), immediate = true)
     }
 
     fun setMode(zoneId: Int, mode: EasyTouchMode) {
-        enqueueChange(zoneId, mapOf("mode" to mode.code), immediate = true)
+        val changes = linkedMapOf<String, Any>("mode" to mode.code)
+        if (mode != EasyTouchMode.OFF && mode != EasyTouchMode.ZONE_OFF && currentEffectiveStatus()?.systemPower == false) {
+            changes["power"] = 1
+        }
+        enqueueChange(zoneId, changes, immediate = true)
     }
 
     fun adjustCoolSp(zoneId: Int, delta: Int) {
-        val z = liveStatus.value?.zones?.get(zoneId) ?: return
+        val active = storage.activeThermostat()
+        val vCfg = active?.virtualControlFor(zoneId)
         val cfg = configFor(zoneId)
+        if (active != null && vCfg != null && vCfg.enabled) {
+            updateVirtualControl(zoneId) { cur ->
+                val next = (cur.targetTempF + delta).coerceIn(cfg.minCoolF, cfg.maxCoolF)
+                cur.copy(targetTempF = next)
+            }
+            return
+        }
+        val z = currentEffectiveStatus()?.zones?.get(zoneId) ?: return
         val next = (z.coolSp + delta).coerceIn(cfg.minCoolF, cfg.maxCoolF)
         enqueueChange(zoneId, mapOf("cool_sp" to next))
     }
 
     fun adjustHeatSp(zoneId: Int, delta: Int) {
-        val z = liveStatus.value?.zones?.get(zoneId) ?: return
+        val active = storage.activeThermostat()
+        val vCfg = active?.virtualControlFor(zoneId)
         val cfg = configFor(zoneId)
+        if (active != null && vCfg != null && vCfg.enabled) {
+            updateVirtualControl(zoneId) { cur ->
+                val next = (cur.targetTempF + delta).coerceIn(cfg.minHeatF, cfg.maxHeatF)
+                cur.copy(targetTempF = next)
+            }
+            return
+        }
+        val z = currentEffectiveStatus()?.zones?.get(zoneId) ?: return
         val next = (z.heatSp + delta).coerceIn(cfg.minHeatF, cfg.maxHeatF)
         enqueueChange(zoneId, mapOf("heat_sp" to next))
     }
 
     fun adjustDrySp(zoneId: Int, delta: Int) {
-        val z = liveStatus.value?.zones?.get(zoneId) ?: return
+        val active = storage.activeThermostat()
+        val vCfg = active?.virtualControlFor(zoneId)
         val cfg = configFor(zoneId)
+        if (active != null && vCfg != null && vCfg.enabled) {
+            updateVirtualControl(zoneId) { cur ->
+                val next = (cur.targetTempF + delta).coerceIn(cfg.minCoolF, cfg.maxCoolF)
+                cur.copy(targetTempF = next)
+            }
+            return
+        }
+        val z = currentEffectiveStatus()?.zones?.get(zoneId) ?: return
         val next = (z.drySp + delta).coerceIn(cfg.minCoolF, cfg.maxCoolF)
         enqueueChange(zoneId, mapOf("dry_sp" to next))
     }
 
     fun adjustAutoSp(zoneId: Int, heatDelta: Int = 0, coolDelta: Int = 0) {
-        val z = liveStatus.value?.zones?.get(zoneId) ?: return
         val cfg = configFor(zoneId)
         val deadband = preferences.value.autoModeDeadbandF.coerceIn(1, 10)
+        val active = storage.activeThermostat()
+        val vCfg = active?.virtualControlFor(zoneId)
+        if (active != null && vCfg != null && vCfg.enabled) {
+            updateVirtualControl(zoneId) { cur ->
+                var nextHeat = (cur.targetAutoHeatF + heatDelta).coerceIn(cfg.minHeatF, cfg.maxHeatF)
+                var nextCool = (cur.targetAutoCoolF + coolDelta).coerceIn(cfg.minCoolF, cfg.maxCoolF)
+                if (nextCool - nextHeat < deadband) {
+                    if (heatDelta != 0) {
+                        nextCool = (nextHeat + deadband).coerceAtMost(cfg.maxCoolF)
+                        nextHeat = (nextCool - deadband).coerceAtLeast(cfg.minHeatF)
+                    } else {
+                        nextHeat = (nextCool - deadband).coerceAtLeast(cfg.minHeatF)
+                        nextCool = (nextHeat + deadband).coerceAtMost(cfg.maxCoolF)
+                    }
+                }
+                cur.copy(targetAutoHeatF = nextHeat, targetAutoCoolF = nextCool)
+            }
+            return
+        }
+        val z = currentEffectiveStatus()?.zones?.get(zoneId) ?: return
         var nextHeat = (z.autoHeatSp + heatDelta).coerceIn(cfg.minHeatF, cfg.maxHeatF)
         var nextCool = (z.autoCoolSp + coolDelta).coerceIn(cfg.minCoolF, cfg.maxCoolF)
         if (nextCool - nextHeat < deadband) {
@@ -399,10 +613,12 @@ class DesktopController(
     }
 
     fun setFanRaw(zoneId: Int, fanKey: String, rawValue: Int) {
-        val z = liveStatus.value?.zones?.get(zoneId)
+        val status = currentEffectiveStatus()
+        val z = status?.zones?.get(zoneId)
         val changes = if (z != null) {
             val active = storage.activeThermostat()
-            val prefix = liveStatus.value?.modelPrefix?.ifBlank { active?.modelPrefix.orEmpty() }.orEmpty()
+            val prefix = status?.modelPrefix?.ifBlank { active?.modelPrefix.orEmpty() }
+                ?: active?.modelPrefix.orEmpty()
             dev.easytouch.rv.protocol.FanEncoding.buildFanChanges(z.modeNum, configFor(zoneId), prefix, rawValue)
         } else {
             mapOf(fanKey to dev.easytouch.rv.protocol.FanEncoding.sanitizeForWrite(rawValue))
@@ -414,7 +630,7 @@ class DesktopController(
 
     fun configFor(zoneId: Int): ZoneConfig {
         val active = storage.activeThermostat()
-        val prefix = liveStatus.value?.modelPrefix?.ifBlank { active?.modelPrefix.orEmpty() }
+        val prefix = currentEffectiveStatus()?.modelPrefix?.ifBlank { active?.modelPrefix.orEmpty() }
             ?: active?.modelPrefix.orEmpty()
         return _zoneConfigs.value[zoneId]
             ?: active?.cachedConfigs?.get(zoneId)
@@ -432,6 +648,7 @@ class DesktopController(
             _cloudSignInBusy.value = true
             _cloudError.value = null
             try {
+                val prevActiveId = storage.activeThermostat()?.id
                 val existing = storage.getCloudCredentials()
                 val sameUser = existing != null && existing.email.equals(email.trim(), ignoreCase = true)
                 val result = awsClient.signInAndProvision(
@@ -442,6 +659,7 @@ class DesktopController(
                     existingCertId = if (sameUser) existing.certId else "",
                 )
                 storage.setCloudCredentials(result.credentialsRecord)
+                _cloudSignedInEmail.value = result.credentialsRecord.email
                 var firstId: String? = null
                 for (d in result.devices) {
                     val saved = SavedThermostat(
@@ -455,8 +673,13 @@ class DesktopController(
                     storage.upsertThermostat(saved, makeActive = firstId == null && storage.activeThermostat() == null)
                     if (firstId == null) firstId = saved.id
                 }
+                val newActive = storage.activeThermostat()
+                val switched = newActive?.id != prevActiveId
+                if (switched) {
+                    resetPerThermostatUiState(newActive)
+                }
                 showBanner("Signed in — synced ${result.devices.size} thermostat(s) with persistent mTLS cert.")
-                connectActiveThermostat()
+                connectActiveThermostat(resetSmartControllers = switched)
             } catch (t: Throwable) {
                 logger.e(LogCategory.CLOUD, "Cloud sign-in failed: ${t.message}")
                 _cloudError.value = t.message ?: "Cloud sign-in failed"
@@ -469,7 +692,10 @@ class DesktopController(
     fun signOutCloud() {
         scope.launch(Dispatchers.IO) {
             cloudTransport.disconnect()
-            storage.setCloudCredentials(null)
+            activeCloudTopic = null
+            runCatching { storage.setCloudCredentials(null) }
+                .onFailure { logger.e(LogCategory.CLOUD, "Failed clearing cloud credentials: ${it.message}") }
+            _cloudSignedInEmail.value = null
             showBanner("Signed out of Micro-Air Cloud.")
             connectActiveThermostat()
         }
@@ -490,8 +716,14 @@ class DesktopController(
 
     fun addBleThermostat(dev: DesktopDiscoveredBle, passcode: String) {
         if (passcode.isNotBlank()) {
-            storage.setBlePasscode(dev.mac, passcode)
+            val savedOk = runCatching { storage.setBlePasscode(dev.mac, passcode); true }
+                .onFailure {
+                    logger.e(LogCategory.BLE, "Failed saving BLE passcode: ${it.message}")
+                    showBanner("Failed saving BLE passcode: ${it.message}")
+                }.getOrDefault(false)
+            if (!savedOk) return
         }
+        val prevActiveId = storage.activeThermostat()?.id
         storage.upsertThermostat(
             SavedThermostat(
                 id = dev.mac.uppercase(),
@@ -503,19 +735,34 @@ class DesktopController(
             ),
             makeActive = true,
         )
+        val nextActive = storage.activeThermostat()
+        val switched = nextActive?.id != prevActiveId
+        if (switched) {
+            resetPerThermostatUiState(nextActive)
+        }
         showBanner("Added ${dev.name} — connecting via local BLE.")
-        connectActiveThermostat()
+        connectActiveThermostat(forceBleReconnect = true, resetSmartControllers = switched)
     }
 
     fun saveBlePasscode(mac: String, passcode: String) {
-        storage.setBlePasscode(mac, passcode)
+        val ok = runCatching { storage.setBlePasscode(mac, passcode); true }
+            .onFailure {
+                logger.e(LogCategory.BLE, "Failed saving BLE passcode: ${it.message}")
+                showBanner("Failed saving BLE passcode: ${it.message}")
+            }.getOrDefault(false)
+        if (!ok) return
         showBanner("Saved BLE passcode for $mac — reconnecting.")
-        connectActiveThermostat()
+        connectActiveThermostat(forceBleReconnect = true)
     }
 
     fun removeThermostat(id: String) {
+        val prevActiveId = storage.activeThermostat()?.id
         storage.removeThermostat(id)
-        connectActiveThermostat()
+        val nextActive = storage.activeThermostat()
+        if (nextActive?.id != prevActiveId) {
+            resetPerThermostatUiState(nextActive)
+            connectActiveThermostat(resetSmartControllers = true)
+        }
     }
 
     // ── Smart Features: BT Env Sensors, Virtual Control, Auto Heat, Drift ───
@@ -529,51 +776,93 @@ class DesktopController(
             val filtered = prefs.assignedSensors.filterNot { it.mac.equals(sensor.mac, ignoreCase = true) }
             prefs.copy(assignedSensors = filtered + sensor)
         }
-        scope.launch(Dispatchers.IO) { evaluateSmartFeatures() }
+        requestEvaluateSmartFeatures()
     }
 
     fun removeAssignedSensor(mac: String) {
         storage.updatePreferences { prefs ->
             prefs.copy(assignedSensors = prefs.assignedSensors.filterNot { it.mac.equals(mac, ignoreCase = true) })
         }
-        scope.launch(Dispatchers.IO) { evaluateSmartFeatures() }
+        requestEvaluateSmartFeatures()
     }
 
-    fun updateVirtualControl(zoneId: Int, cfg: ZoneVirtualControlConfig) {
+    fun updateVirtualControl(zoneId: Int, cfg: ZoneVirtualControlConfig) =
+        updateVirtualControl(zoneId) { cfg }
+
+    fun updateVirtualControl(zoneId: Int, transform: (ZoneVirtualControlConfig) -> ZoneVirtualControlConfig) {
         val active = storage.activeThermostat() ?: return
+        val zoneSnapshot = currentEffectiveStatus()?.zones?.get(zoneId)
+        var wasEnabled = false
+        var finalCfg: ZoneVirtualControlConfig? = null
         storage.updateThermostat(active.id) { dev ->
-            dev.copy(zoneVirtualControl = dev.zoneVirtualControl + (zoneId to cfg))
+            val cur = dev.virtualControlFor(zoneId)
+            wasEnabled = cur.enabled
+            val next = transform(cur)
+            val initialized = if (!wasEnabled && next.enabled && zoneSnapshot != null) {
+                // Seed virtual targets from current wall setpoints so enabling never jumps unexpectedly
+                next.copy(
+                    targetTempF = zoneSnapshot.activeSingleSetpoint() ?: next.targetTempF,
+                    targetAutoHeatF = zoneSnapshot.autoHeatSp,
+                    targetAutoCoolF = zoneSnapshot.autoCoolSp,
+                )
+            } else {
+                next
+            }
+            finalCfg = initialized
+            dev.copy(zoneVirtualControl = dev.zoneVirtualControl + (zoneId to initialized))
         }
-        if (!cfg.enabled) virtualZoneController.reset(zoneId)
-        scope.launch(Dispatchers.IO) { evaluateSmartFeatures() }
+        val applied = finalCfg ?: return
+        if (wasEnabled && !applied.enabled) {
+            scope.launch(Dispatchers.IO) {
+                evalMutex.withLock {
+                    virtualZoneController.reset(zoneId)
+                }
+                val z = currentEffectiveStatus()?.zones?.get(zoneId)
+                if (z != null) {
+                    val restore = virtualZoneController.buildRestoreTargetChanges(z, applied)
+                    if (restore.isNotEmpty() && _activeTransport.value != DesktopActiveTransport.NONE) {
+                        enqueueChange(zoneId, restore, immediate = true)
+                    }
+                }
+                evaluateSmartFeatures()
+            }
+        } else {
+            requestEvaluateSmartFeatures()
+        }
     }
 
     fun updateDriftAlertConfig(cfg: DriftAlertConfig) {
         storage.updatePreferences { it.copy(driftAlertConfig = cfg) }
-        scope.launch(Dispatchers.IO) { evaluateSmartFeatures() }
+        requestEvaluateSmartFeatures()
     }
 
     fun dismissAlert(alertId: String) {
-        driftMonitor.dismiss(alertId)
-        _activeAlerts.value = _activeAlerts.value.filterNot { it.id == alertId }
+        dismissedAlertIds.add(alertId)
+        _activeAlerts.update { list -> list.filterNot { it.id == alertId } }
+        scope.launch(Dispatchers.IO) {
+            evalMutex.withLock {
+                driftMonitor.dismiss(alertId)
+            }
+            _activeAlerts.update { list -> list.filterNot { it.id == alertId } }
+        }
     }
 
     fun updateOatAirflowConfig(transform: (OatAirflowConfig) -> OatAirflowConfig) {
         storage.updatePreferences { it.copy(oatAirflowConfig = transform(it.oatAirflowConfig)) }
-        scope.launch(Dispatchers.IO) { evaluateSmartFeatures() }
+        requestEvaluateSmartFeatures()
     }
 
     fun triggerOatFanSweep(zoneId: Int) {
         oatSweepCoordinator.requestSweep(zoneId)
         showBanner("Sweeping Zone ${zoneId + 1} fan to flush stagnant OAT air…")
-        scope.launch(Dispatchers.IO) { evaluateSmartFeatures() }
+        requestEvaluateSmartFeatures()
     }
 
     fun triggerOatFanSweepAll() {
-        val status = liveStatus.value ?: return
+        val status = currentEffectiveStatus() ?: return
         oatSweepCoordinator.requestSweepAll(status.sortedZoneIds)
         showBanner("Queued sequential fan sweep across measured zones…")
-        scope.launch(Dispatchers.IO) { evaluateSmartFeatures() }
+        requestEvaluateSmartFeatures()
     }
 
     fun cancelOatFanSweep() {
@@ -582,12 +871,34 @@ class DesktopController(
             enqueueChange(restore.zoneId, restore.changes, immediate = true)
             showBanner("Canceled OAT fan sweep on Zone ${restore.zoneId + 1}; restored prior mode.")
         }
-        scope.launch(Dispatchers.IO) { evaluateSmartFeatures() }
+        requestEvaluateSmartFeatures()
+    }
+
+    private fun requestEvaluateSmartFeatures() {
+        evalPending.set(true)
+        scope.launch(Dispatchers.IO) {
+            evaluateSmartFeatures()
+        }
     }
 
     private suspend fun evaluateSmartFeatures() {
+        if (!evalMutex.tryLock()) {
+            evalPending.set(true)
+            return
+        }
+        try {
+            do {
+                evalPending.set(false)
+                evaluateSmartFeaturesLocked()
+            } while (evalPending.getAndSet(false))
+        } finally {
+            evalMutex.unlock()
+        }
+    }
+
+    private fun evaluateSmartFeaturesLocked() {
         val active = storage.activeThermostat() ?: return
-        val status = liveStatus.value ?: return
+        val status = currentEffectiveStatus() ?: return
         val prefs = preferences.value
         val readingsMap = sensorReadings.value
         val now = System.currentTimeMillis()
@@ -674,6 +985,8 @@ class DesktopController(
                 exteriorTempF = resolvedOutdoor.tempF,
                 staleTimeoutMs = staleMs,
                 exteriorOatStagnant = resolvedOutdoor.isStagnant,
+                systemPower = status.systemPower,
+                autoModeDeadbandF = prefs.autoModeDeadbandF,
             )
             nextSnapshots[zoneId] = vOut.snapshot
             if (vOut.changesToSend.isNotEmpty() && _activeTransport.value != DesktopActiveTransport.NONE) {
@@ -698,13 +1011,19 @@ class DesktopController(
             }
 
             val measuredTemp = vOut.snapshot.remoteTempF ?: zone.insideTempF.toDouble()
+            val modeCat = zone.mode?.category
             val targetTemp: Double? = when {
-                vCfg.enabled -> when (zone.mode?.category) {
-                    ModeCategory.AUTO -> ((vCfg.targetAutoHeatF + vCfg.targetAutoCoolF) / 2.0)
-                    else -> vCfg.targetTempF.toDouble()
-                }
+                modeCat == ModeCategory.AUTO -> null
+                vCfg.enabled -> vCfg.targetTempF.toDouble()
                 else -> zone.activeSingleSetpoint()?.toDouble()
             }
+            val targetAutoHeatF: Double? = if (modeCat == ModeCategory.AUTO) {
+                (if (vCfg.enabled) vCfg.targetAutoHeatF else zone.autoHeatSp).toDouble()
+            } else null
+            val targetAutoCoolF: Double? = if (modeCat == ModeCategory.AUTO) {
+                (if (vCfg.enabled) vCfg.targetAutoCoolF else zone.autoCoolSp).toDouble()
+            } else null
+
             allAlerts += driftMonitor.evaluateZone(
                 zone = zone,
                 zoneName = active.zoneLabel(zoneId),
@@ -716,13 +1035,24 @@ class DesktopController(
                 targetTempF = targetTemp,
                 sensorStale = vCfg.enabled && vOut.snapshot.isStale,
                 config = prefs.driftAlertConfig,
+                targetAutoHeatF = targetAutoHeatF,
+                targetAutoCoolF = targetAutoCoolF,
             )
+        }
+
+        // Guard against thermostat switch occurring during evaluation
+        if (storage.activeThermostat()?.id != active.id) return
+
+        val activeIds = allAlerts.map { it.id }.toSet()
+        dismissedAlertIds.retainAll(activeIds)
+        for (id in dismissedAlertIds) {
+            driftMonitor.dismiss(id)
         }
 
         _resolvedOutdoorByZone.value = nextResolvedOutdoor
         _virtualSnapshots.value = nextSnapshots
         _autoHeatDecisions.value = nextAutoDecisions
-        _activeAlerts.value = allAlerts
+        _activeAlerts.update { allAlerts.filterNot { it.id in dismissedAlertIds } }
     }
 
     // ── Fuel Profiles, Tools & Diagnostics ──────────────────────────────────
@@ -741,13 +1071,21 @@ class DesktopController(
         }
     }
 
-    fun updateAutoHeatCutoff(zoneId: Int, cfg: AutoHeatCutoffConfig) {
+    fun updateAutoHeatCutoff(zoneId: Int, cfg: AutoHeatCutoffConfig) =
+        updateAutoHeatCutoff(zoneId) { cfg }
+
+    fun updateAutoHeatCutoff(zoneId: Int, transform: (AutoHeatCutoffConfig) -> AutoHeatCutoffConfig) {
         val active = storage.activeThermostat() ?: return
         storage.updateThermostat(active.id) { dev ->
-            dev.copy(zoneAutoHeatCutoff = dev.zoneAutoHeatCutoff + (zoneId to cfg))
+            val next = transform(dev.autoHeatCutoffFor(zoneId))
+            dev.copy(zoneAutoHeatCutoff = dev.zoneAutoHeatCutoff + (zoneId to next))
         }
-        autoHeatController.clearDwell(zoneId)
-        scope.launch(Dispatchers.IO) { evaluateSmartFeatures() }
+        scope.launch(Dispatchers.IO) {
+            evalMutex.withLock {
+                autoHeatController.clearDwell(zoneId)
+            }
+            evaluateSmartFeatures()
+        }
     }
 
     fun renameZone(zoneId: Int, newName: String) {
@@ -769,13 +1107,14 @@ class DesktopController(
 
     fun refreshExtraData(zoneId: Int) {
         scope.launch(Dispatchers.IO) {
+            val expectedId = storage.activeThermostat()?.id
             val extra = when (_activeTransport.value) {
                 DesktopActiveTransport.BLE -> bleBridge.fetchExtraData(zoneId)
                 DesktopActiveTransport.CLOUD -> cloudTransport.fetchExtraData(zoneId)
                 DesktopActiveTransport.NONE -> null
             }
-            if (extra != null) {
-                _extraDataByZone.value = _extraDataByZone.value + (zoneId to extra)
+            if (extra != null && storage.activeThermostat()?.id == expectedId) {
+                _extraDataByZone.update { it + (zoneId to extra) }
                 _zoneOatSnapshots.value = oatTracker.recordExtraData(
                     extra = extra,
                     config = preferences.value.oatAirflowConfig,
@@ -783,7 +1122,7 @@ class DesktopController(
                     activeSweepRemainingSec = oatSweepCoordinator.remainingSeconds(),
                 )
                 showBanner("Refreshed roof-unit ExtraData for Zone ${zoneId + 1}.")
-            } else {
+            } else if (extra == null) {
                 showBanner("No ExtraData returned for Zone ${zoneId + 1}.")
             }
         }
@@ -791,17 +1130,23 @@ class DesktopController(
 
     fun refreshStatusNow() {
         scope.launch(Dispatchers.IO) {
-            val st = when (_activeTransport.value) {
+            val expectedId = storage.activeThermostat()?.id
+            val transport = _activeTransport.value
+            if (transport == DesktopActiveTransport.NONE) {
+                connectActiveThermostat()
+                return@launch
+            }
+            val st = when (transport) {
                 DesktopActiveTransport.BLE -> bleBridge.fetchStatus(storage.getCloudCredentials()?.canonicalEmail)
                 DesktopActiveTransport.CLOUD -> cloudTransport.fetchStatus()
                 DesktopActiveTransport.NONE -> null
             }
             if (st != null) {
-                _rawStatus.value = st
-                cycleTracker.record(st)
+                onNewStatus(st, forceBypassSettle = true, expectedDeviceId = expectedId)
                 evaluateSmartFeatures()
             } else {
-                connectActiveThermostat()
+                logger.w(LogCategory.ARBITER, "Manual refresh returned no status on $transport; keeping supervisor loop active")
+                showBanner("Status refresh timed out — supervisor will retry automatically.")
             }
         }
     }
@@ -829,12 +1174,14 @@ class DesktopController(
     fun exportLogsText(): String = logger.exportPlainText()
 
     fun shutdown() {
+        coalescer.cancelAll()
         connectionJob?.cancel()
         sensorLoopJob?.cancel()
         bleBridge.shutdown()
         runCatching {
             kotlinx.coroutines.runBlocking { cloudTransport.disconnect() }
         }
+        activeCloudTopic = null
         scope.cancel()
     }
 }

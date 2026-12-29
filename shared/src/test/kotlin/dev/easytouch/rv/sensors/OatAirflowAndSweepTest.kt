@@ -288,13 +288,26 @@ class OatAirflowAndSweepTest {
         coord.requestSweep(0)
         val start = coord.tick(idleSt, zCfgs, "350", snapsIdle, cfg, hasBtExterior = false)
         assertTrue(start is OatSweepAction.StartSweep)
+        val startAct = start as OatSweepAction.StartSweep
+        assertTrue("Default 60s sweep must extend >= minAirflowSeconds + 15", startAct.durationSec >= 75)
 
-        now += 61_000L
-        val fanOnlySt = statusOf(
+        // Poll at 5s confirms FAN_ONLY started (airflow tracking begins)
+        now += 5_000L
+        val fanOnlySt5 = statusOf(
             mapOf(0 to idleZone.copy(modeNum = EasyTouchMode.FAN_ONLY.code, fanOnlyRaw = 1, activityRaw = 1)),
             receivedAtMs = now,
         )
-        val restore = coord.tick(fanOnlySt, zCfgs, "350", tracker.recordStatus(fanOnlySt, cfg), cfg, hasBtExterior = false)
+        assertNull(coord.tick(fanOnlySt5, zCfgs, "350", tracker.recordStatus(fanOnlySt5, cfg), cfg, hasBtExterior = false))
+
+        // At 61s total (56s airflow < 60s minAirflow) the sweep must still be running
+        now += 56_000L
+        val fanOnlySt61 = fanOnlySt5.copy(receivedAtMs = now)
+        assertNull(coord.tick(fanOnlySt61, zCfgs, "350", tracker.recordStatus(fanOnlySt61, cfg), cfg, hasBtExterior = false))
+
+        // At 76s total (71s airflow >= 60s, verified fresh), restores BOTH autoFan=67 & gasFan=67 without fanOnly=0
+        now += 15_000L
+        val fanOnlySt76 = fanOnlySt61.copy(receivedAtMs = now)
+        val restore = coord.tick(fanOnlySt76, zCfgs, "350", tracker.recordStatus(fanOnlySt76, cfg), cfg, hasBtExterior = false)
         assertTrue(restore is OatSweepAction.RestoreAfterSweep)
         val r = restore as OatSweepAction.RestoreAfterSweep
         assertEquals(EasyTouchMode.AUTO_FURNACE.code, r.changes["mode"])
@@ -324,5 +337,112 @@ class OatAirflowAndSweepTest {
         assertEquals(OutdoorTempSource.ROOF_OAT_STAGNANT, resolved.source)
         assertEquals(29.0, resolved.displayTempF!!, 0.01)
         assertNull(resolved.tempF)
+    }
+
+    @Test
+    fun stalePreSweepPollDoesNotPrematurelyAbortAndDefaultSweepVerifiesOat() {
+        var now = 12_000_000L
+        val coord = OatFanSweepCoordinator(clockMs = { now })
+        val tracker = OatAirflowTracker(clockMs = { now })
+        val cfg = OatAirflowConfig() // Default: minAirflowSeconds=60, sweepDurationSeconds=60
+        val zCfgs = mapOf(0 to ZoneConfig.fallbackFor(0, "350"))
+
+        val idleSt = statusOf(
+            zones = mapOf(0 to zone(zoneId = 0, modeNum = EasyTouchMode.HEAT_PUMP.code, outsideTempF = 95, activityRaw = 0)),
+            receivedAtMs = now,
+        )
+        coord.requestSweep(0)
+        val start = coord.tick(idleSt, zCfgs, "350", tracker.recordStatus(idleSt, cfg), cfg, hasBtExterior = false)
+        assertTrue(start is OatSweepAction.StartSweep)
+
+        // At T=20s (stale 30s Cloud poll still reports pre-sweep HEAT_PUMP): MUST NOT abort or strand zone!
+        now += 20_000L
+        val stalePoll = idleSt.copy(receivedAtMs = now)
+        val at20 = coord.tick(stalePoll, zCfgs, "350", tracker.recordStatus(stalePoll, cfg), cfg, hasBtExterior = false)
+        assertNull("Stale pre-sweep poll must not trigger AbortedByUser", at20)
+        assertEquals(0, coord.activeZoneId)
+
+        // At T=25s, FAN_ONLY is finally confirmed by thermostat -> airflow clock starts
+        now += 5_000L
+        val fanSt25 = statusOf(
+            zones = mapOf(0 to zone(zoneId = 0, modeNum = EasyTouchMode.FAN_ONLY.code, outsideTempF = 55, activityRaw = 1, fanOnlyRaw = 1)),
+            receivedAtMs = now,
+        )
+        assertNull(coord.tick(fanSt25, zCfgs, "350", tracker.recordStatus(fanSt25, cfg), cfg, hasBtExterior = false))
+
+        // At T=75s (50s of confirmed airflow < 60s minAirflowSeconds): waits until OAT is actually verified!
+        now += 50_000L
+        val fanSt75 = fanSt25.copy(receivedAtMs = now)
+        assertNull(coord.tick(fanSt75, zCfgs, "350", tracker.recordStatus(fanSt75, cfg), cfg, hasBtExterior = false))
+
+        // At T=86s (61s of confirmed airflow >= 60s): OAT verified at 41F -> restores cleanly with verifiedOatF=41!
+        now += 11_000L
+        val fanSt86 = statusOf(
+            zones = mapOf(0 to zone(zoneId = 0, modeNum = EasyTouchMode.FAN_ONLY.code, outsideTempF = 41, activityRaw = 1, fanOnlyRaw = 1)),
+            receivedAtMs = now,
+        )
+        val snaps86 = tracker.recordStatus(fanSt86, cfg)
+        assertTrue(snaps86[0]!!.isPurgedFresh)
+        assertEquals(41, snaps86[0]!!.verifiedOatF)
+        val restore = coord.tick(fanSt86, zCfgs, "350", snaps86, cfg, hasBtExterior = false)
+        assertTrue(restore is OatSweepAction.RestoreAfterSweep)
+        assertEquals(41, (restore as OatSweepAction.RestoreAfterSweep).capturedOatF)
+        assertEquals(EasyTouchMode.HEAT_PUMP.code, restore.changes["mode"])
+
+        // Retry-safe restore: if write dropped and zone is STILL in FAN_ONLY 16s later, coordinator retries restore!
+        now += 16_000L
+        val stuckFanSt = fanSt86.copy(receivedAtMs = now)
+        val retry = coord.tick(stuckFanSt, zCfgs, "350", tracker.recordStatus(stuckFanSt, cfg), cfg, hasBtExterior = false)
+        assertTrue("Dropped restore write must retry when zone stays stuck in FAN_ONLY", retry is OatSweepAction.RestoreAfterSweep)
+    }
+
+    @Test
+    fun autoFurnaceWithZeroGasFanDoesNotCountAsMovingAirAndZoneOffNormalizesToOff() {
+        // AUTO_FURNACE (11) with gasFanRaw=0 and autoFanRaw=0x80 (normal cooling auto fan) must NOT move roof air
+        val autoFurnaceNoGasFan = zone(
+            zoneId = 0,
+            modeNum = EasyTouchMode.AUTO_FURNACE.code,
+            outsideTempF = 30,
+            activityRaw = 60,
+            gasFanRaw = 0,
+        ).copy(autoFanRaw = 0x80)
+        assertFalse(OatAirflowTracker.isZoneMovingAirOverOat(autoFurnaceNoGasFan, systemPower = true, modelPrefix = "350"))
+
+        val autoFurnaceCycledAutoFan = autoFurnaceNoGasFan.copy(autoFanRaw = 0x43)
+        assertFalse(OatAirflowTracker.isZoneMovingAirOverOat(autoFurnaceCycledAutoFan, systemPower = true, modelPrefix = "350"))
+
+        // Manual sweep respects systemPower=false and normalizes ZONE_OFF(16) -> OFF(0)
+        var now = 15_000_000L
+        val coord = OatFanSweepCoordinator(clockMs = { now })
+        val cfg = OatAirflowConfig(minAirflowSeconds = 10, sweepDurationSeconds = 25)
+        val zCfgs = mapOf(0 to ZoneConfig.fallbackFor(0, "350"))
+
+        val poweredOffSt = statusOf(
+            zones = mapOf(0 to zone(zoneId = 0, modeNum = EasyTouchMode.ZONE_OFF.code, outsideTempF = 50, activityRaw = 0)),
+            receivedAtMs = now,
+            systemPower = false,
+        )
+        coord.requestSweep(0)
+        val skipped = coord.tick(poweredOffSt, zCfgs, "350", emptyMap(), cfg, hasBtExterior = false)
+        assertTrue(skipped is OatSweepAction.SkippedAlreadyActive)
+
+        val zoneOffPowerOn = poweredOffSt.copy(systemPower = true, prmFlags = 0x08)
+        coord.requestSweep(0)
+        val start = coord.tick(zoneOffPowerOn, zCfgs, "350", emptyMap(), cfg, hasBtExterior = false)
+        assertTrue(start is OatSweepAction.StartSweep)
+
+        // Simulate backward clock jump -> monotonic guard must prevent negative/rewound elapsed time
+        now -= 60_000L
+        assertTrue(coord.remainingSeconds() <= 25L)
+
+        // Advance past sweep duration -> restores mode=0 (OFF), not 16 (ZONE_OFF)
+        now += 90_000L
+        val fanSt = statusOf(
+            zones = mapOf(0 to zone(zoneId = 0, modeNum = EasyTouchMode.FAN_ONLY.code, outsideTempF = 40, activityRaw = 1, fanOnlyRaw = 1)),
+            receivedAtMs = now,
+        )
+        val restore = coord.tick(fanSt, zCfgs, "350", emptyMap(), cfg, hasBtExterior = false)
+        assertTrue(restore is OatSweepAction.RestoreAfterSweep)
+        assertEquals(EasyTouchMode.OFF.code, (restore as OatSweepAction.RestoreAfterSweep).changes["mode"])
     }
 }

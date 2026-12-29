@@ -41,8 +41,11 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -66,6 +69,7 @@ import dev.easytouch.rv.ui.theme.BleEmerald
 import dev.easytouch.rv.ui.theme.CoolCyan
 import dev.easytouch.rv.ui.theme.FaultRed
 import dev.easytouch.rv.ui.theme.WarnGold
+import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
 private enum class SensorSubTab(val label: String) {
@@ -160,7 +164,13 @@ private fun SensorDiscoverySection(
     val assigned = state.preferences.assignedSensors
     val assignedMacs = assigned.map { it.mac.uppercase() }.toSet()
     val readings = state.btSensorReadings
-    val now = System.currentTimeMillis()
+    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(5_000L)
+            now = System.currentTimeMillis()
+        }
+    }
 
     // 1. Assigned Sensors Card
     Surface(
@@ -539,64 +549,99 @@ private fun VirtualZoneControlSection(
                 )
 
                 if (vCfg.exteriorHysteresisEnabled) {
+                    var mildGapDraft by remember(active.id, zId, vCfg.mildGapF) {
+                        mutableFloatStateOf(vCfg.mildGapF.toFloat())
+                    }
+                    val mildGapPreview = (mildGapDraft * 2f).roundToInt() / 2.0
                     Text(
-                        String.format("Mild-Weather Gap: %.1f°F (prevents short-cycling)", vCfg.mildGapF),
+                        String.format("Mild-Weather Gap: %.1f°F (prevents short-cycling)", mildGapPreview),
                         style = MaterialTheme.typography.labelSmall,
                     )
                     Slider(
-                        value = vCfg.mildGapF.toFloat(),
-                        onValueChange = { v ->
-                            val rounded = (v * 2f).roundToInt() / 2.0
-                            viewModel.updateZoneVirtualControl(zId) { it.copy(mildGapF = rounded) }
+                        value = mildGapDraft,
+                        onValueChange = { mildGapDraft = it },
+                        onValueChangeFinished = {
+                            val rounded = (mildGapDraft * 2f).roundToInt() / 2.0
+                            if (rounded != vCfg.mildGapF) {
+                                viewModel.updateZoneVirtualControl(zId) { it.copy(mildGapF = rounded) }
+                            }
                         },
                         valueRange = 1.5f..5.0f,
                         steps = 6,
                     )
 
+                    var extremeGapDraft by remember(active.id, zId, vCfg.extremeGapF) {
+                        mutableFloatStateOf(vCfg.extremeGapF.toFloat())
+                    }
+                    val extremeGapPreview = (extremeGapDraft * 2f).roundToInt() / 2.0
                     Text(
-                        String.format("Extreme-Weather Gap: %.1f°F (tight control under heavy load)", vCfg.extremeGapF),
+                        String.format("Extreme-Weather Gap: %.1f°F (tight control under heavy load)", extremeGapPreview),
                         style = MaterialTheme.typography.labelSmall,
                     )
                     Slider(
-                        value = vCfg.extremeGapF.toFloat(),
-                        onValueChange = { v ->
-                            val rounded = (v * 2f).roundToInt() / 2.0
-                            viewModel.updateZoneVirtualControl(zId) { it.copy(extremeGapF = rounded) }
+                        value = extremeGapDraft,
+                        onValueChange = { extremeGapDraft = it },
+                        onValueChangeFinished = {
+                            val rounded = (extremeGapDraft * 2f).roundToInt() / 2.0
+                            if (rounded != vCfg.extremeGapF) {
+                                viewModel.updateZoneVirtualControl(zId) { it.copy(extremeGapF = rounded) }
+                            }
                         },
                         valueRange = 0.5f..3.0f,
                         steps = 4,
                     )
                 }
 
+                var minOnDraft by remember(active.id, zId, vCfg.minCycleOnMinutes) {
+                    mutableFloatStateOf(vCfg.minCycleOnMinutes.toFloat())
+                }
+                var minOffDraft by remember(active.id, zId, vCfg.minCycleOffMinutes) {
+                    mutableFloatStateOf(vCfg.minCycleOffMinutes.toFloat())
+                }
                 Text(
-                    "Anti-Short-Cycle Min On: ${vCfg.minCycleOnMinutes} min  ·  Min Off: ${vCfg.minCycleOffMinutes} min",
+                    "Anti-Short-Cycle Min On: ${minOnDraft.roundToInt()} min  ·  Min Off: ${minOffDraft.roundToInt()} min",
                     style = MaterialTheme.typography.labelSmall,
                 )
                 Slider(
-                    value = vCfg.minCycleOnMinutes.toFloat(),
-                    onValueChange = { v ->
-                        viewModel.updateZoneVirtualControl(zId) { it.copy(minCycleOnMinutes = v.roundToInt()) }
+                    value = minOnDraft,
+                    onValueChange = { minOnDraft = it },
+                    onValueChangeFinished = {
+                        val next = minOnDraft.roundToInt()
+                        if (next != vCfg.minCycleOnMinutes) {
+                            viewModel.updateZoneVirtualControl(zId) { it.copy(minCycleOnMinutes = next) }
+                        }
                     },
                     valueRange = 1f..15f,
                     steps = 13,
                 )
                 Slider(
-                    value = vCfg.minCycleOffMinutes.toFloat(),
-                    onValueChange = { v ->
-                        viewModel.updateZoneVirtualControl(zId) { it.copy(minCycleOffMinutes = v.roundToInt()) }
+                    value = minOffDraft,
+                    onValueChange = { minOffDraft = it },
+                    onValueChangeFinished = {
+                        val next = minOffDraft.roundToInt()
+                        if (next != vCfg.minCycleOffMinutes) {
+                            viewModel.updateZoneVirtualControl(zId) { it.copy(minCycleOffMinutes = next) }
+                        }
                     },
                     valueRange = 1f..15f,
                     steps = 13,
                 )
 
+                var maxOffsetDraft by remember(active.id, zId, vCfg.maxWallOffsetF) {
+                    mutableFloatStateOf(vCfg.maxWallOffsetF.toFloat())
+                }
                 Text(
-                    "Max Safe Wall Setpoint Offset: ±${vCfg.maxWallOffsetF}°F (safety clamp around target)",
+                    "Max Safe Wall Setpoint Offset: ±${maxOffsetDraft.roundToInt()}°F (safety clamp around target)",
                     style = MaterialTheme.typography.labelSmall,
                 )
                 Slider(
-                    value = vCfg.maxWallOffsetF.toFloat(),
-                    onValueChange = { v ->
-                        viewModel.updateZoneVirtualControl(zId) { it.copy(maxWallOffsetF = v.roundToInt()) }
+                    value = maxOffsetDraft,
+                    onValueChange = { maxOffsetDraft = it },
+                    onValueChangeFinished = {
+                        val next = maxOffsetDraft.roundToInt()
+                        if (next != vCfg.maxWallOffsetF) {
+                            viewModel.updateZoneVirtualControl(zId) { it.copy(maxWallOffsetF = next) }
+                        }
                     },
                     valueRange = 3f..8f,
                     steps = 4,
@@ -660,48 +705,93 @@ private fun DriftAlertsConfigSection(
             if (cfg.enabled) {
                 HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
 
+                var maxDriftDraft by remember(cfg.maxDriftFromTargetF) {
+                    mutableFloatStateOf(cfg.maxDriftFromTargetF.toFloat())
+                }
                 Text(
-                    String.format("Max Excursion From Target: %.1f°F", cfg.maxDriftFromTargetF),
+                    String.format("Max Excursion From Target: %.1f°F", maxDriftDraft.roundToInt().toDouble()),
                     style = MaterialTheme.typography.labelSmall,
                 )
                 Slider(
-                    value = cfg.maxDriftFromTargetF.toFloat(),
-                    onValueChange = { v -> viewModel.updateDriftAlertConfig { it.copy(maxDriftFromTargetF = v.roundToInt().toDouble()) } },
+                    value = maxDriftDraft,
+                    onValueChange = { maxDriftDraft = it },
+                    onValueChangeFinished = {
+                        val next = maxDriftDraft.roundToInt().toDouble()
+                        if (next != cfg.maxDriftFromTargetF) {
+                            viewModel.updateDriftAlertConfig { it.copy(maxDriftFromTargetF = next) }
+                        }
+                    },
                     valueRange = 3f..10f,
                     steps = 6,
                 )
 
+                var runawayWindowDraft by remember(cfg.runawaySlopeWindowMinutes) {
+                    mutableFloatStateOf(cfg.runawaySlopeWindowMinutes.toFloat())
+                }
                 Text(
-                    "Runaway Slope Check Window: ${cfg.runawaySlopeWindowMinutes} min (flags ≥ ${String.format("%.1f", cfg.minRunawayDeltaF)}°F wrong-way move)",
+                    "Runaway Slope Check Window: ${runawayWindowDraft.roundToInt()} min (flags ≥ ${String.format("%.1f", cfg.minRunawayDeltaF)}°F wrong-way move)",
                     style = MaterialTheme.typography.labelSmall,
                 )
                 Slider(
-                    value = cfg.runawaySlopeWindowMinutes.toFloat(),
-                    onValueChange = { v -> viewModel.updateDriftAlertConfig { it.copy(runawaySlopeWindowMinutes = v.roundToInt()) } },
+                    value = runawayWindowDraft,
+                    onValueChange = { runawayWindowDraft = it },
+                    onValueChangeFinished = {
+                        val next = runawayWindowDraft.roundToInt()
+                        if (next != cfg.runawaySlopeWindowMinutes) {
+                            viewModel.updateDriftAlertConfig { it.copy(runawaySlopeWindowMinutes = next) }
+                        }
+                    },
                     valueRange = 10f..30f,
                     steps = 3,
                 )
 
-                Text("Freeze Safety Floor: ${cfg.freezeAlertF}°F", style = MaterialTheme.typography.labelSmall)
+                var freezeAlertDraft by remember(cfg.freezeAlertF) {
+                    mutableFloatStateOf(cfg.freezeAlertF.toFloat())
+                }
+                Text("Freeze Safety Floor: ${freezeAlertDraft.roundToInt()}°F", style = MaterialTheme.typography.labelSmall)
                 Slider(
-                    value = cfg.freezeAlertF.toFloat(),
-                    onValueChange = { v -> viewModel.updateDriftAlertConfig { it.copy(freezeAlertF = v.roundToInt()) } },
+                    value = freezeAlertDraft,
+                    onValueChange = { freezeAlertDraft = it },
+                    onValueChangeFinished = {
+                        val next = freezeAlertDraft.roundToInt()
+                        if (next != cfg.freezeAlertF) {
+                            viewModel.updateDriftAlertConfig { it.copy(freezeAlertF = next) }
+                        }
+                    },
                     valueRange = 35f..55f,
                     steps = 19,
                 )
 
-                Text("Overheat / Pet Safety Ceiling: ${cfg.overheatAlertF}°F", style = MaterialTheme.typography.labelSmall)
+                var overheatAlertDraft by remember(cfg.overheatAlertF) {
+                    mutableFloatStateOf(cfg.overheatAlertF.toFloat())
+                }
+                Text("Overheat / Pet Safety Ceiling: ${overheatAlertDraft.roundToInt()}°F", style = MaterialTheme.typography.labelSmall)
                 Slider(
-                    value = cfg.overheatAlertF.toFloat(),
-                    onValueChange = { v -> viewModel.updateDriftAlertConfig { it.copy(overheatAlertF = v.roundToInt()) } },
+                    value = overheatAlertDraft,
+                    onValueChange = { overheatAlertDraft = it },
+                    onValueChangeFinished = {
+                        val next = overheatAlertDraft.roundToInt()
+                        if (next != cfg.overheatAlertF) {
+                            viewModel.updateDriftAlertConfig { it.copy(overheatAlertF = next) }
+                        }
+                    },
                     valueRange = 78f..100f,
                     steps = 21,
                 )
 
-                Text("High Humidity Alert: ${cfg.highHumidityPercent}% RH", style = MaterialTheme.typography.labelSmall)
+                var highHumidityDraft by remember(cfg.highHumidityPercent) {
+                    mutableFloatStateOf(cfg.highHumidityPercent.toFloat())
+                }
+                Text("High Humidity Alert: ${highHumidityDraft.roundToInt()}% RH", style = MaterialTheme.typography.labelSmall)
                 Slider(
-                    value = cfg.highHumidityPercent.toFloat(),
-                    onValueChange = { v -> viewModel.updateDriftAlertConfig { it.copy(highHumidityPercent = v.roundToInt()) } },
+                    value = highHumidityDraft,
+                    onValueChange = { highHumidityDraft = it },
+                    onValueChangeFinished = {
+                        val next = highHumidityDraft.roundToInt()
+                        if (next != cfg.highHumidityPercent) {
+                            viewModel.updateDriftAlertConfig { it.copy(highHumidityPercent = next) }
+                        }
+                    },
                     valueRange = 60f..85f,
                     steps = 4,
                 )
@@ -709,12 +799,21 @@ private fun DriftAlertsConfigSection(
                 HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
                 Text("Aranet Air Quality Thresholds", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
 
-                Text("CO₂ Warning Alert: ${cfg.highCo2Ppm} ppm (Critical: ${cfg.criticalCo2Ppm} ppm)", style = MaterialTheme.typography.labelSmall)
+                var highCo2Draft by remember(cfg.highCo2Ppm) {
+                    mutableFloatStateOf(cfg.highCo2Ppm.toFloat())
+                }
+                val warnCo2Preview = (highCo2Draft / 100f).roundToInt() * 100
+                val critCo2Preview = (warnCo2Preview + 600).coerceAtMost(3000)
+                Text("CO₂ Warning Alert: $warnCo2Preview ppm (Critical: $critCo2Preview ppm)", style = MaterialTheme.typography.labelSmall)
                 Slider(
-                    value = cfg.highCo2Ppm.toFloat(),
-                    onValueChange = { v ->
-                        val warn = (v / 100f).roundToInt() * 100
-                        viewModel.updateDriftAlertConfig { it.copy(highCo2Ppm = warn, criticalCo2Ppm = (warn + 600).coerceAtMost(3000)) }
+                    value = highCo2Draft,
+                    onValueChange = { highCo2Draft = it },
+                    onValueChangeFinished = {
+                        val warn = (highCo2Draft / 100f).roundToInt() * 100
+                        val crit = (warn + 600).coerceAtMost(3000)
+                        if (warn != cfg.highCo2Ppm || crit != cfg.criticalCo2Ppm) {
+                            viewModel.updateDriftAlertConfig { it.copy(highCo2Ppm = warn, criticalCo2Ppm = crit) }
+                        }
                     },
                     valueRange = 800f..2000f,
                     steps = 11,
@@ -727,26 +826,43 @@ private fun DriftAlertsConfigSection(
                     onCheckedChange = { usePci -> viewModel.updateDriftAlertConfig { it.copy(radonUsePciL = usePci) } },
                 )
 
+                var radonWarnDraft by remember(cfg.radonWarningBqM3) {
+                    mutableFloatStateOf(cfg.radonWarningBqM3.toFloat())
+                }
+                val radonBqPreview = (radonWarnDraft / 10f).roundToInt() * 10
                 val radonWarnLabel = if (cfg.radonUsePciL) {
-                    String.format("Radon Warning: %.1f pCi/L (%d Bq/m³)", cfg.radonWarningBqM3 / 37.0, cfg.radonWarningBqM3)
+                    String.format("Radon Warning: %.1f pCi/L (%d Bq/m³)", radonBqPreview / 37.0, radonBqPreview)
                 } else {
-                    "Radon Warning: ${cfg.radonWarningBqM3} Bq/m³"
+                    "Radon Warning: $radonBqPreview Bq/m³"
                 }
                 Text(radonWarnLabel, style = MaterialTheme.typography.labelSmall)
                 Slider(
-                    value = cfg.radonWarningBqM3.toFloat(),
-                    onValueChange = { v ->
-                        val bq = (v / 10f).roundToInt() * 10
-                        viewModel.updateDriftAlertConfig { it.copy(radonWarningBqM3 = bq, radonCriticalBqM3 = (bq + 48).coerceAtMost(400)) }
+                    value = radonWarnDraft,
+                    onValueChange = { radonWarnDraft = it },
+                    onValueChangeFinished = {
+                        val bq = (radonWarnDraft / 10f).roundToInt() * 10
+                        val crit = (bq + 48).coerceAtMost(400)
+                        if (bq != cfg.radonWarningBqM3 || crit != cfg.radonCriticalBqM3) {
+                            viewModel.updateDriftAlertConfig { it.copy(radonWarningBqM3 = bq, radonCriticalBqM3 = crit) }
+                        }
                     },
                     valueRange = 40f..250f,
                     steps = 20,
                 )
 
-                Text("Stale BT Sensor Fallback Timeout: ${cfg.staleSensorMinutes} min", style = MaterialTheme.typography.labelSmall)
+                var staleSensorDraft by remember(cfg.staleSensorMinutes) {
+                    mutableFloatStateOf(cfg.staleSensorMinutes.toFloat())
+                }
+                Text("Stale BT Sensor Fallback Timeout: ${staleSensorDraft.roundToInt()} min", style = MaterialTheme.typography.labelSmall)
                 Slider(
-                    value = cfg.staleSensorMinutes.toFloat(),
-                    onValueChange = { v -> viewModel.updateDriftAlertConfig { it.copy(staleSensorMinutes = v.roundToInt()) } },
+                    value = staleSensorDraft,
+                    onValueChange = { staleSensorDraft = it },
+                    onValueChangeFinished = {
+                        val next = staleSensorDraft.roundToInt()
+                        if (next != cfg.staleSensorMinutes) {
+                            viewModel.updateDriftAlertConfig { it.copy(staleSensorMinutes = next) }
+                        }
+                    },
                     valueRange = 2f..15f,
                     steps = 12,
                 )
@@ -762,10 +878,10 @@ private fun AssignSensorDialog(
     onDismiss: () -> Unit,
     onSave: (AssignedBtSensor) -> Unit,
 ) {
-    var name by remember { mutableStateOf(initial.customName) }
-    var role by remember { mutableStateOf(initial.role) }
-    var zoneId by remember { mutableStateOf(initial.zoneId ?: state.selectedZoneId) }
-    var offsetF by remember { mutableDoubleStateOf(initial.tempOffsetF) }
+    var name by remember(initial.mac) { mutableStateOf(initial.customName) }
+    var role by remember(initial.mac) { mutableStateOf(initial.role) }
+    var zoneId by remember(initial.mac) { mutableStateOf(initial.zoneId ?: state.selectedZoneId) }
+    var offsetF by remember(initial.mac) { mutableDoubleStateOf(initial.tempOffsetF) }
     val zoneIds = state.status?.sortedZoneIds?.ifEmpty { listOf(0) } ?: listOf(0, 1, 2)
 
     AlertDialog(

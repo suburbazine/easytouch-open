@@ -52,12 +52,21 @@ class CycleTelemetryTracker(
 ) {
     private val lock = Any()
     private val byZone = linkedMapOf<Int, ZoneCycleTelemetry>()
+    private val lastRecordedAtMsByZone = mutableMapOf<Int, Long>()
     private val _telemetry = MutableStateFlow<Map<Int, ZoneCycleTelemetry>>(emptyMap())
     val telemetry: StateFlow<Map<Int, ZoneCycleTelemetry>> = _telemetry.asStateFlow()
 
     fun record(status: ThermostatStatus) = synchronized(lock) {
         val now = status.receivedAtMs.takeIf { it > 0L } ?: clockMs()
+        var anyUpdated = false
         for ((zoneId, z) in status.zones) {
+            val lastRecorded = lastRecordedAtMsByZone[zoneId]
+            if (lastRecorded != null && now < lastRecorded) {
+                continue // Ignore out-of-order delayed status frames
+            }
+            lastRecordedAtMsByZone[zoneId] = now
+            anyUpdated = true
+
             val nextState = z.activeState(status.systemPower)
             val prev = byZone[zoneId] ?: ZoneCycleTelemetry(
                 zoneId = zoneId,
@@ -94,10 +103,11 @@ class CycleTelemetryTracker(
                 )
             }
 
-            // Transition: active cooling/heating -> stopped (cut-out)
+            // Transition: active cooling/heating -> stopped OR direct COOLING <-> HEATING switch
             if (wasRunning && (!nowRunning || prev.currentState != nextState)) {
                 val durSec = prev.currentCycleStartedMs?.let { ((now - it) / 1_000L).coerceAtLeast(0L) }
                 val sp = prev.currentCycleSetpointF ?: relevantSetpoint(z, prev.currentState)
+                val nextSp = if (nowRunning) relevantSetpoint(z, nextState) else null
                 updated = updated.copy(
                     completedCoolCycles = if (prev.currentState == HvacActiveState.COOLING) prev.completedCoolCycles + 1 else prev.completedCoolCycles,
                     completedHeatCycles = if (prev.currentState == HvacActiveState.HEATING) prev.completedHeatCycles + 1 else prev.completedHeatCycles,
@@ -110,19 +120,28 @@ class CycleTelemetryTracker(
                     lastHeatCutOutDeltaF = if (prev.currentState == HvacActiveState.HEATING && sp != null) {
                         sp - z.insideTempF
                     } else updated.lastHeatCutOutDeltaF,
+                    lastCoolCutInDeltaF = if (nowRunning && nextState == HvacActiveState.COOLING && nextSp != null) {
+                        z.insideTempF - nextSp
+                    } else updated.lastCoolCutInDeltaF,
+                    lastHeatCutInDeltaF = if (nowRunning && nextState == HvacActiveState.HEATING && nextSp != null) {
+                        nextSp - z.insideTempF
+                    } else updated.lastHeatCutInDeltaF,
                     currentCycleStartedMs = if (nowRunning) now else null,
                     currentCycleCutInTempF = if (nowRunning) z.insideTempF else null,
-                    currentCycleSetpointF = if (nowRunning) relevantSetpoint(z, nextState) else null,
+                    currentCycleSetpointF = nextSp,
                 )
             }
 
             byZone[zoneId] = updated
         }
-        _telemetry.value = byZone.toMap()
+        if (anyUpdated) {
+            _telemetry.value = byZone.toMap()
+        }
     }
 
     fun reset() = synchronized(lock) {
         byZone.clear()
+        lastRecordedAtMsByZone.clear()
         _telemetry.value = emptyMap()
     }
 

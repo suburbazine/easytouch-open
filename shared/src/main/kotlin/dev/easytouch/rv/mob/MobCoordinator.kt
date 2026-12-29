@@ -1,5 +1,11 @@
 package dev.easytouch.rv.mob
 
+import java.security.SecureRandom
+
+private val MOB_NANO_ORIGIN: Long = System.nanoTime()
+private fun defaultMonotonicMobClockMs(): Long =
+    1_000_000L + (System.nanoTime() - MOB_NANO_ORIGIN) / 1_000_000L
+
 enum class MobRole(val label: String) {
     DISABLED("Off"),
     PRIMARY("Primary"),
@@ -55,9 +61,10 @@ sealed class MobAction {
  * can never monopolize the thermostat.
  */
 class MobCoordinator(
-    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val clockMs: () -> Long = ::defaultMonotonicMobClockMs,
 ) {
     private val lock = Any()
+    private var lastMonotonicMs: Long? = null
 
     private var config: MobConfig = MobConfig()
     private var targetHash24: Int = 0
@@ -68,23 +75,55 @@ class MobCoordinator(
     private var role: MobRole = MobRole.DISABLED
     private var activePrimary: MobPeerInfo? = null
     private var incomingChallenge: MobPendingChallenge? = null
-    private var lastHandledChallengeKey: Long = -1L
+    private val handledChallengeKeys = linkedMapOf<Long, Long>()
 
-    private var outgoingSeq: Int = 1
+    private var outgoingSeq: Int = SecureRandom().nextInt(255) + 1
     private var outgoingStartedAtMs: Long = 0L
     private var outgoingTimeoutSec: Int = 15
+    private var outgoingTargetPrimaryId: Int = 0
 
     // Burst beacon window for YIELDED / DENY_ACTIVE announcements
     private var burstFrame: MobBeaconFrame? = null
-    private var burstUntilMs: Long = 0L
-    private var yieldedUntilMs: Long = 0L
-    private var assumingUntilMs: Long = 0L
+    private var burstUntilMs: Long? = null
+    private var yieldedUntilMs: Long? = null
+    private var awaitingYieldDisconnect: Boolean = false
+    private var assumingUntilMs: Long? = null
     private var lastYieldedPeerId: Int = 0
     private var autoRequestedPeerId: Int = 0
 
     private var lastAdvertisedFrame: MobBeaconFrame? = null
 
-    fun snapshot(): MobSnapshot = synchronized(lock) { buildSnapshotLocked(clockMs()) }
+    private fun monotonicNowLocked(): Long {
+        val raw = clockMs()
+        val prev = lastMonotonicMs
+        val mono = if (prev == null || raw >= prev) raw else prev
+        lastMonotonicMs = mono
+        return mono
+    }
+
+    private fun challengeKey(challengerId24: Int, seq: Int): Long =
+        (challengerId24.toLong() shl 8) or (seq.toLong() and 0xFFL)
+
+    private fun pruneHandledChallengesLocked(now: Long) {
+        val iter = handledChallengeKeys.entries.iterator()
+        while (iter.hasNext()) {
+            val e = iter.next()
+            if ((now - e.value) > HANDLED_CHALLENGE_TTL_MS) {
+                iter.remove()
+            }
+        }
+        while (handledChallengeKeys.size > MAX_HANDLED_CHALLENGES) {
+            val oldest = handledChallengeKeys.keys.firstOrNull() ?: break
+            handledChallengeKeys.remove(oldest)
+        }
+    }
+
+    private fun recordHandledChallengeLocked(challengerId24: Int, seq: Int, now: Long) {
+        pruneHandledChallengesLocked(now)
+        handledChallengeKeys[challengeKey(challengerId24, seq)] = now
+    }
+
+    fun snapshot(): MobSnapshot = synchronized(lock) { buildSnapshotLocked(monotonicNowLocked()) }
 
     /**
      * True when the local arbiter should stay off the thermostat's BLE slot because another
@@ -93,9 +132,11 @@ class MobCoordinator(
      */
     fun shouldDeferBleToPrimary(): Boolean = synchronized(lock) {
         if (!config.enabled) return false
-        val now = clockMs()
-        if (bleConnected || now < assumingUntilMs) return false
-        role == MobRole.REQUESTING_HANDOFF || activePrimary != null || now < yieldedUntilMs
+        val now = monotonicNowLocked()
+        val assuming = assumingUntilMs != null && now < assumingUntilMs!!
+        if (bleConnected || assuming) return false
+        val yielded = yieldedUntilMs != null && now < yieldedUntilMs!!
+        role == MobRole.REQUESTING_HANDOFF || activePrimary != null || yielded
     }
 
     /**
@@ -106,8 +147,9 @@ class MobCoordinator(
     fun shouldAutoRequestNow(): Boolean = synchronized(lock) {
         if (!config.enabled || !config.autoRequestOnBusy || !appForeground) return false
         if (bleConnected || role != MobRole.STANDBY) return false
-        val now = clockMs()
-        if (now < yieldedUntilMs || now < assumingUntilMs) return false
+        val now = monotonicNowLocked()
+        if (yieldedUntilMs != null && now < yieldedUntilMs!!) return false
+        if (assumingUntilMs != null && now < assumingUntilMs!!) return false
         val peer = activePrimary ?: return false
         peer.operatorId24 != autoRequestedPeerId
     }
@@ -119,30 +161,33 @@ class MobCoordinator(
         isVirtualControlActive: Boolean,
         isAppForeground: Boolean,
     ): List<MobAction> = synchronized(lock) {
-        val now = clockMs()
+        val now = monotonicNowLocked()
         val prevEnabled = config.enabled
         val newHash = MobCodec.thermostatHash24(thermostatKey)
         val hashChanged = newHash != targetHash24
 
         config = newConfig
         targetHash24 = newHash
-        bleConnected = isBleConnected
         virtualControlActive = isVirtualControlActive
         appForeground = isAppForeground
 
         val actions = mutableListOf<MobAction>()
 
         if (!config.enabled || targetHash24 == 0) {
+            bleConnected = isBleConnected
             if (prevEnabled || role != MobRole.DISABLED) {
                 role = MobRole.DISABLED
                 activePrimary = null
                 incomingChallenge = null
+                handledChallengeKeys.clear()
                 burstFrame = null
-                burstUntilMs = 0L
-                yieldedUntilMs = 0L
-                assumingUntilMs = 0L
+                burstUntilMs = null
+                yieldedUntilMs = null
+                awaitingYieldDisconnect = false
+                assumingUntilMs = null
                 lastYieldedPeerId = 0
                 autoRequestedPeerId = 0
+                outgoingTargetPrimaryId = 0
                 actions += MobAction.DismissChallengeNotification
                 stopAdvIfNeededLocked()?.let { actions += it }
             }
@@ -150,27 +195,53 @@ class MobCoordinator(
         }
 
         if (hashChanged) {
+            role = MobRole.STANDBY
             activePrimary = null
             incomingChallenge = null
+            handledChallengeKeys.clear()
             burstFrame = null
-            yieldedUntilMs = 0L
-            assumingUntilMs = 0L
+            burstUntilMs = null
+            yieldedUntilMs = null
+            awaitingYieldDisconnect = false
+            assumingUntilMs = null
             lastYieldedPeerId = 0
             autoRequestedPeerId = 0
+            outgoingTargetPrimaryId = 0
             actions += MobAction.DismissChallengeNotification
+            stopAdvIfNeededLocked()?.let { actions += it }
         }
+
+        // Ignore transient isBleConnected=true during post-yield async GATT disconnect until
+        // disconnect is observed (or cooldown expires) so role never flips back to PRIMARY mid-yield!
+        val effectiveBleConnected = if (awaitingYieldDisconnect) {
+            if (!isBleConnected) {
+                awaitingYieldDisconnect = false
+                false
+            } else if (yieldedUntilMs != null && now < yieldedUntilMs!!) {
+                false
+            } else {
+                awaitingYieldDisconnect = false
+                true
+            }
+        } else {
+            isBleConnected
+        }
+        bleConnected = effectiveBleConnected
+
+        val stillAssuming = assumingUntilMs != null && now < assumingUntilMs!!
 
         if (bleConnected) {
             activePrimary = null
-            assumingUntilMs = 0L
+            assumingUntilMs = null
             lastYieldedPeerId = 0
             autoRequestedPeerId = 0
+            outgoingTargetPrimaryId = 0
             if (role != MobRole.YIELD_PENDING) {
                 role = MobRole.PRIMARY
             }
         } else if (role == MobRole.DISABLED) {
             role = MobRole.STANDBY
-        } else if ((role == MobRole.PRIMARY || role == MobRole.YIELD_PENDING) && now >= assumingUntilMs) {
+        } else if ((role == MobRole.PRIMARY || role == MobRole.YIELD_PENDING) && !stillAssuming) {
             // Lost BLE connection while primary (outside active assume-primary dial grace)
             if (incomingChallenge != null) {
                 incomingChallenge = null
@@ -188,13 +259,14 @@ class MobCoordinator(
         if (frame.thermostatHash24 != targetHash24) return emptyList()
         if (frame.operatorId24 == config.operatorId24 || frame.operatorId24 == 0) return emptyList()
 
-        val now = clockMs()
+        val now = monotonicNowLocked()
         val peerName = frame.operatorName.ifBlank { "Op-${frame.operatorId24.toString(16).takeLast(4).uppercase()}" }
         val actions = mutableListOf<MobAction>()
 
         when (frame.type) {
             MobFrameType.PRIMARY_LEASE -> {
-                val ignoreStaleFromYieldingPeer = now < assumingUntilMs &&
+                val stillAssuming = assumingUntilMs != null && now < assumingUntilMs!!
+                val ignoreStaleFromYieldingPeer = stillAssuming &&
                     (lastYieldedPeerId == 0 || frame.operatorId24 == lastYieldedPeerId)
                 if (!bleConnected && !ignoreStaleFromYieldingPeer) {
                     activePrimary = MobPeerInfo(
@@ -213,13 +285,14 @@ class MobCoordinator(
 
             MobFrameType.HANDOFF_REQUEST -> {
                 if (bleConnected && (role == MobRole.PRIMARY || role == MobRole.YIELD_PENDING)) {
-                    val key = (frame.operatorId24.toLong() shl 8) or (frame.seq.toLong() and 0xFFL)
-                    if (key == lastHandledChallengeKey) {
+                    pruneHandledChallengesLocked(now)
+                    val key = challengeKey(frame.operatorId24, frame.seq)
+                    if (key in handledChallengeKeys) {
                         return emptyList()
                     }
-                    // Already tracking this exact challenge? Ignore duplicate adv packets
-                    val cur = incomingChallenge
-                    if (cur != null && cur.challengerId24 == frame.operatorId24 && cur.seq == frame.seq) {
+                    // Refuse both duplicate packets AND overlapping second challengers while a
+                    // challenge is already pending so AFK auto-yield cannot be livelocked!
+                    if (incomingChallenge != null) {
                         return emptyList()
                     }
                     val effectiveTimeout = minOf(
@@ -241,13 +314,17 @@ class MobCoordinator(
             }
 
             MobFrameType.YIELDED -> {
-                if (role == MobRole.REQUESTING_HANDOFF && frame.seq == (outgoingSeq and 0xFF)) {
+                val expectedSender = outgoingTargetPrimaryId.takeIf { it != 0 } ?: activePrimary?.operatorId24
+                val senderMatches = expectedSender == null || frame.operatorId24 == expectedSender
+                if (role == MobRole.REQUESTING_HANDOFF && frame.seq == (outgoingSeq and 0xFF) && senderMatches) {
                     role = MobRole.PRIMARY
                     activePrimary = null
-                    yieldedUntilMs = 0L
+                    yieldedUntilMs = null
+                    awaitingYieldDisconnect = false
                     assumingUntilMs = now + ASSUME_GRACE_MS
                     lastYieldedPeerId = frame.operatorId24
                     autoRequestedPeerId = 0
+                    outgoingTargetPrimaryId = 0
                     stopAdvIfNeededLocked()?.let { actions += it }
                     actions += MobAction.Banner("$peerName yielded BLE slot — assuming Primary control!")
                     actions += MobAction.AssumePrimaryBle("MOB handoff accepted by $peerName")
@@ -258,9 +335,12 @@ class MobCoordinator(
             }
 
             MobFrameType.DENY_ACTIVE -> {
-                if (role == MobRole.REQUESTING_HANDOFF && frame.seq == (outgoingSeq and 0xFF)) {
+                val expectedSender = outgoingTargetPrimaryId.takeIf { it != 0 } ?: activePrimary?.operatorId24
+                val senderMatches = expectedSender == null || frame.operatorId24 == expectedSender
+                if (role == MobRole.REQUESTING_HANDOFF && frame.seq == (outgoingSeq and 0xFF) && senderMatches) {
                     role = MobRole.STANDBY
                     autoRequestedPeerId = frame.operatorId24
+                    outgoingTargetPrimaryId = 0
                     stopAdvIfNeededLocked()?.let { actions += it }
                     actions += MobAction.Banner("$peerName is actively controlling the thermostat (Stay Primary).")
                 }
@@ -276,12 +356,14 @@ class MobCoordinator(
     fun requestPrimaryControl(): List<MobAction> = synchronized(lock) {
         if (!config.enabled || targetHash24 == 0) return emptyList()
         if (bleConnected) return emptyList()
-        val now = clockMs()
+        val now = monotonicNowLocked()
         outgoingSeq = ((outgoingSeq + 1) and 0xFF).let { if (it == 0) 1 else it }
         outgoingStartedAtMs = now
         outgoingTimeoutSec = config.handoffTimeoutSeconds.coerceIn(5, 60)
+        outgoingTargetPrimaryId = activePrimary?.operatorId24 ?: 0
         role = MobRole.REQUESTING_HANDOFF
-        yieldedUntilMs = 0L
+        yieldedUntilMs = null
+        awaitingYieldDisconnect = false
         autoRequestedPeerId = activePrimary?.operatorId24 ?: 0
 
         val actions = mutableListOf<MobAction>()
@@ -294,6 +376,7 @@ class MobCoordinator(
     fun cancelHandoffRequest(): List<MobAction> = synchronized(lock) {
         if (role != MobRole.REQUESTING_HANDOFF) return emptyList()
         role = MobRole.STANDBY
+        outgoingTargetPrimaryId = 0
         listOfNotNull(stopAdvIfNeededLocked(), MobAction.Banner("Canceled MOB handoff request."))
     }
 
@@ -302,8 +385,8 @@ class MobCoordinator(
      */
     fun stayPrimary(): List<MobAction> = synchronized(lock) {
         val challenge = incomingChallenge ?: return emptyList()
-        val now = clockMs()
-        lastHandledChallengeKey = (challenge.challengerId24.toLong() shl 8) or (challenge.seq.toLong() and 0xFFL)
+        val now = monotonicNowLocked()
+        recordHandledChallengeLocked(challenge.challengerId24, challenge.seq, now)
         incomingChallenge = null
         role = if (bleConnected) MobRole.PRIMARY else MobRole.STANDBY
 
@@ -331,18 +414,20 @@ class MobCoordinator(
      * Primary operator taps "Yield Now" (or auto-yields when AFK timeout hits 0).
      */
     fun yieldNow(autoExpired: Boolean = false): List<MobAction> = synchronized(lock) {
-        val now = clockMs()
+        val now = monotonicNowLocked()
         val challenge = incomingChallenge
         val seq = challenge?.seq ?: 0
         val challengerName = challenge?.challengerName ?: "another operator"
         if (challenge != null) {
-            lastHandledChallengeKey = (challenge.challengerId24.toLong() shl 8) or (challenge.seq.toLong() and 0xFFL)
+            recordHandledChallengeLocked(challenge.challengerId24, challenge.seq, now)
         }
         incomingChallenge = null
         bleConnected = false
         role = MobRole.STANDBY
+        outgoingTargetPrimaryId = 0
         // Stay yielded long enough for the challenger to connect and start its own PRIMARY_LEASE
         yieldedUntilMs = now + POST_YIELD_COOLDOWN_MS
+        awaitingYieldDisconnect = true
 
         burstFrame = MobBeaconFrame(
             thermostatHash24 = targetHash24,
@@ -377,14 +462,24 @@ class MobCoordinator(
      */
     fun tick(): List<MobAction> = synchronized(lock) {
         if (!config.enabled || targetHash24 == 0) return emptyList()
-        val now = clockMs()
+        val now = monotonicNowLocked()
         val actions = mutableListOf<MobAction>()
 
+        pruneHandledChallengesLocked(now)
+
         // 1. Expire finished burst beacon (YIELDED / DENY_ACTIVE)
-        if (burstFrame != null && now >= burstUntilMs) {
+        val bUntil = burstUntilMs
+        if (burstFrame != null && (bUntil == null || now >= bUntil)) {
             burstFrame = null
-            burstUntilMs = 0L
+            burstUntilMs = null
             actions += reconcileAdvertisingLocked(now)
+        }
+
+        // 1b. Clear expired post-yield cooldown
+        val yUntil = yieldedUntilMs
+        if (yUntil != null && now >= yUntil) {
+            yieldedUntilMs = null
+            awaitingYieldDisconnect = false
         }
 
         // 2. Expire stale peer Primary lease (operator walked away / phone died)
@@ -396,8 +491,9 @@ class MobCoordinator(
         }
 
         // 2b. If AssumePrimary dial window elapsed without BLE connecting, return to Standby
-        if (assumingUntilMs > 0L && now >= assumingUntilMs) {
-            assumingUntilMs = 0L
+        val aUntil = assumingUntilMs
+        if (aUntil != null && now >= aUntil) {
+            assumingUntilMs = null
             lastYieldedPeerId = 0
             if (!bleConnected && role == MobRole.PRIMARY) {
                 role = MobRole.STANDBY
@@ -426,6 +522,7 @@ class MobCoordinator(
                 activePrimary = null
                 assumingUntilMs = now + ASSUME_GRACE_MS
                 autoRequestedPeerId = 0
+                outgoingTargetPrimaryId = 0
                 stopAdvIfNeededLocked()?.let { actions += it }
                 actions += MobAction.Banner("Handoff timeout elapsed — assuming Primary BLE control!")
                 actions += MobAction.AssumePrimaryBle("MOB request timeout elapsed")
@@ -437,8 +534,9 @@ class MobCoordinator(
     }
 
     private fun reconcileAdvertisingLocked(now: Long): List<MobAction> {
+        val bUntil = burstUntilMs
         val desired: MobBeaconFrame? = when {
-            burstFrame != null && now < burstUntilMs -> burstFrame
+            burstFrame != null && bUntil != null && now < bUntil -> burstFrame
             role == MobRole.REQUESTING_HANDOFF -> MobBeaconFrame(
                 thermostatHash24 = targetHash24,
                 operatorId24 = config.operatorId24,
@@ -490,6 +588,7 @@ class MobCoordinator(
 
         val ch = incomingChallenge
         val peer = activePrimary
+        val yielded = yieldedUntilMs != null && now < yieldedUntilMs!!
         val statusLine = when (role) {
             MobRole.DISABLED -> "MOB Mode off"
             MobRole.PRIMARY -> "MOB Primary (${effectiveSelfNameLocked()}) · Beacon active"
@@ -497,7 +596,7 @@ class MobCoordinator(
             MobRole.REQUESTING_HANDOFF -> "Requesting Primary from ${peer?.operatorName ?: "peer"} (${outRem}s)…"
             MobRole.STANDBY -> if (peer != null) {
                 "Primary: ${peer.operatorName}${if (peer.virtualControlActive) " · BT Ctrl" else ""}"
-            } else if (now < yieldedUntilMs) {
+            } else if (yielded) {
                 "Yielded BLE slot — tap Take Control to reclaim"
             } else {
                 "MOB Standby — ready to take Primary"
@@ -519,6 +618,8 @@ class MobCoordinator(
         private const val YIELD_BURST_MS = 5_000L
         private const val DENY_BURST_MS = 4_000L
         private const val POST_YIELD_COOLDOWN_MS = 18_000L
-        private const val ASSUME_GRACE_MS = 10_000L
+        private const val ASSUME_GRACE_MS = 18_000L
+        private const val HANDLED_CHALLENGE_TTL_MS = 90_000L
+        private const val MAX_HANDLED_CHALLENGES = 32
     }
 }
