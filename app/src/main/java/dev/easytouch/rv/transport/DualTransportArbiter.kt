@@ -209,6 +209,21 @@ class DualTransportArbiter(
                 delay(graceSec * 1_000L)
             }
             if (!isForeground) {
+                // Before releasing BLE in the background, restore any active virtual BT offsets back to
+                // the user's true target setpoints so the wall thermostat is never left stranded!
+                val activeDev = repository.activeThermostat()
+                val curStatus = _liveStatus.value
+                if (activeDev != null && curStatus != null && _transportSnapshot.value.activeRoute != ActiveRoute.NONE) {
+                    for ((zId, z) in curStatus.zones) {
+                        val vCfg = activeDev.virtualControlFor(zId)
+                        if (!vCfg.enabled) continue
+                        val restore = virtualZoneController.buildRestoreTargetChanges(z, vCfg)
+                        if (restore.isNotEmpty()) {
+                            logger.i(LogCategory.ARBITER, "Restoring true target $restore on Z${zId + 1} before background BLE release")
+                            sendRawChange(EasyTouchCodec.buildChange(zId, restore))
+                        }
+                    }
+                }
                 logger.i(LogCategory.ARBITER, "Polite BLE release: closing BLE session while backgrounded")
                 supervisorJob?.cancel()
                 supervisorJob = null

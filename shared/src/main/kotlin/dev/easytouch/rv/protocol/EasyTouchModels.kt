@@ -92,9 +92,14 @@ data class ThermostatStatus(
 ) {
     val sortedZoneIds: List<Int> get() = zones.keys.sorted()
 
+    /**
+     * Best outdoor temperature reported directly by the thermostat:
+     * Only trust cloud weather (`PRM[2]`) when the thermostat is actually connected to the cloud;
+     * otherwise `PRM[2]` holds a stale value from the last online session, so prefer per-zone OAT.
+     */
     val outdoorTempF: Int?
-        get() = weatherTempF?.takeIf { EasyTouchConstants.isValidTempF(it) }
-            ?: zones.values.firstNotNullOfOrNull { it.outsideTempF?.takeIf { t -> EasyTouchConstants.isValidTempF(t) } }
+        get() = zones.values.firstNotNullOfOrNull { it.outsideTempF?.takeIf { t -> EasyTouchConstants.isValidTempF(t) } }
+            ?: weatherTempF?.takeIf { cloudConnected && EasyTouchConstants.isValidTempF(it) }
 }
 
 @Serializable

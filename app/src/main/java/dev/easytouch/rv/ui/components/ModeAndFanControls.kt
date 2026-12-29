@@ -170,8 +170,23 @@ fun ModeAndFanControlsCard(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                            ),
                         )
                     }
+                }
+                val isFurnaceMode = zone.modeNum in setOf(3, 4, 11, 13)
+                val isCycledOrAutoFan = activeFanRaw != null &&
+                    ((activeFanRaw and FanEncoding.FAN_CYCLED) != 0 || (activeFanRaw and FanEncoding.FAN_AUTO) != 0)
+                if (isFurnaceMode && isCycledOrAutoFan) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = "Cycled/Auto roof fan runs only with A/C or Heat Pump — ${furnaceProfile.fullLabel} uses its own blowers (pick Low/Med/High for continuous roof circulation).",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
         }

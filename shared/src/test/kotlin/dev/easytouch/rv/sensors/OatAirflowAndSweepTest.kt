@@ -252,4 +252,27 @@ class OatAirflowAndSweepTest {
         assertTrue(abort is OatSweepAction.AbortedByUser)
         assertNull(coord.activeZoneId)
     }
+
+    @Test
+    fun offlineStaleCloudWeatherIsIgnoredInFavorOfZoneOat() {
+        val now = 8_000_000L
+        val tracker = OatAirflowTracker(clockMs = { now })
+        val cfg = OatAirflowConfig(requireAirflowForWallOat = true, minAirflowSeconds = 60)
+
+        // Thermostat offline (cloudConnected=false) has frozen PRM[2]=59F while real zone OAT is 29F!
+        val stOffline = statusOf(
+            zones = mapOf(0 to zone(zoneId = 0, outsideTempF = 29, activityRaw = 60)),
+            receivedAtMs = now,
+            weatherTempF = 59,
+        )
+        assertFalse(stOffline.cloudConnected)
+        assertEquals(29, stOffline.outdoorTempF)
+
+        tracker.recordStatus(stOffline, cfg)
+        val resolved = tracker.resolveForZone(0, stOffline, btExteriorTempF = null, config = cfg)
+        // Must NOT return stale 59F cloud weather!
+        assertEquals(OutdoorTempSource.ROOF_OAT_STAGNANT, resolved.source)
+        assertEquals(29.0, resolved.displayTempF!!, 0.01)
+        assertNull(resolved.tempF)
+    }
 }

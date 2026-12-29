@@ -124,8 +124,11 @@ class EasyTouchCodecTest {
 
         // Masking strips 0x10 and 0x20 before writing
         assertEquals(0xC2, FanEncoding.sanitizeForWrite(0xF2))
-        assertEquals("autoFan", FanEncoding.fanChangeKeyForMode(5, modelPrefix = "350"))
+        // Mode 5 (Heat Pump) uses eleFan (index 8) on all models including EasyTouch 350
+        assertEquals("eleFan", FanEncoding.fanChangeKeyForMode(5, modelPrefix = "350"))
         assertEquals("eleFan", FanEncoding.fanChangeKeyForMode(5, modelPrefix = "352"))
+        assertEquals("autoFan", FanEncoding.fanChangeKeyForMode(11, modelPrefix = "350"))
+        assertEquals("gasFan", FanEncoding.fanChangeKeyForMode(4, modelPrefix = "350"))
     }
 
     @Test

@@ -226,6 +226,7 @@ fun DashboardScreen(
                     thermostat = activeDevice,
                     status = status,
                     selectedZoneId = zone.zoneId,
+                    virtualSnapshots = state.virtualZoneSnapshots,
                     useCelsius = state.preferences.useCelsius,
                     onSelectZone = viewModel::selectZone,
                     onRenameZone = viewModel::renameZone,

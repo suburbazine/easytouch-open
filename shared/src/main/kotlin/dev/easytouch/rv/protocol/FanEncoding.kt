@@ -49,8 +49,7 @@ object FanEncoding {
         1 -> "fanOnly"
         2 -> "coolFan"
         4 -> "gasFan"
-        5 -> if (modelPrefix == "350") "autoFan" else "eleFan"
-        3, 7, 12 -> "eleFan"
+        3, 5, 7, 12 -> "eleFan"
         8, 9, 10, 11 -> "autoFan"
         else -> null // Off (0), Dry (6), Zone Off (16) have no fan key
     }
@@ -59,8 +58,7 @@ object FanEncoding {
         1 -> zone.fanOnlyRaw
         2 -> zone.coolFanRaw
         4 -> zone.gasFanRaw
-        5 -> if (modelPrefix == "350") zone.autoFanRaw else zone.eleFanRaw
-        3, 7, 12 -> zone.eleFanRaw
+        3, 5, 7, 12 -> zone.eleFanRaw
         8, 9, 10, 11 -> zone.autoFanRaw
         else -> null
     }

@@ -40,6 +40,7 @@ import dev.easytouch.rv.data.SavedThermostat
 import dev.easytouch.rv.protocol.EasyTouchConstants
 import dev.easytouch.rv.protocol.HvacActiveState
 import dev.easytouch.rv.protocol.ThermostatStatus
+import dev.easytouch.rv.sensors.VirtualZoneSnapshot
 import dev.easytouch.rv.ui.theme.CoolCyan
 import dev.easytouch.rv.ui.theme.FaultRed
 import dev.easytouch.rv.ui.theme.HeatAmber
@@ -50,6 +51,7 @@ fun ZoneStrip(
     thermostat: SavedThermostat,
     status: ThermostatStatus,
     selectedZoneId: Int,
+    virtualSnapshots: Map<Int, VirtualZoneSnapshot> = emptyMap(),
     useCelsius: Boolean,
     onSelectZone: (Int) -> Unit,
     onRenameZone: (Int, String) -> Unit,
@@ -79,6 +81,21 @@ fun ZoneStrip(
                 else -> MaterialTheme.colorScheme.outline
             }
 
+            val selectedBorderColor = when {
+                z.faultCode > 0 -> FaultRed
+                activeState == HvacActiveState.COOLING -> CoolCyan
+                activeState == HvacActiveState.HEATING -> HeatAmber
+                activeState == HvacActiveState.CYCLE_DELAY -> WarnGold
+                else -> MaterialTheme.colorScheme.primary
+            }
+            val remoteTemp = virtualSnapshots[zId]?.remoteTempF
+            val tempDisplay = if (remoteTemp != null) {
+                if (useCelsius) String.format("%.1f°", (remoteTemp - 32.0) * 5.0 / 9.0)
+                else String.format("%.1f°", remoteTemp)
+            } else {
+                EasyTouchConstants.formatTemperatureShort(z.insideTempF, useCelsius)
+            }
+
             Surface(
                 modifier = Modifier
                     .widthIn(min = 140.dp, max = 192.dp)
@@ -87,7 +104,7 @@ fun ZoneStrip(
                 color = if (selected) MaterialTheme.colorScheme.surfaceVariant else MaterialTheme.colorScheme.surface,
                 border = BorderStroke(
                     width = if (selected) 2.dp else 1.dp,
-                    color = if (selected) MaterialTheme.colorScheme.primary else accent.copy(alpha = 0.4f),
+                    color = if (selected) selectedBorderColor else accent.copy(alpha = 0.4f),
                 ),
             ) {
                 Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
@@ -128,7 +145,7 @@ fun ZoneStrip(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Text(
-                            text = EasyTouchConstants.formatTemperatureShort(z.insideTempF, useCelsius),
+                            text = tempDisplay,
                             style = MaterialTheme.typography.headlineSmall.copy(fontFeatureSettings = "tnum"),
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,

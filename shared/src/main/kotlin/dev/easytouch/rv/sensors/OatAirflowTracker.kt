@@ -198,7 +198,11 @@ class OatAirflowTracker(
             )
         }
 
-        val cloudWeather = status?.weatherTempF?.takeIf { EasyTouchConstants.isValidTempF(it) }
+        // Only trust PRM[2] cloud weather when the thermostat is actually connected to Micro-Air Cloud!
+        // When offline (`cloudConnected == false`), PRM[2] freezes at an old cached weather reading.
+        val cloudWeather = status?.weatherTempF?.takeIf {
+            status.cloudConnected && EasyTouchConstants.isValidTempF(it)
+        }
         if (cloudWeather != null) {
             return ResolvedOutdoorTemp(
                 tempF = cloudWeather.toDouble(),

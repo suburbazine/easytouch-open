@@ -52,7 +52,10 @@ data class VirtualControlOutput(
 class VirtualZoneController(
     private val clockMs: () -> Long = { System.currentTimeMillis() },
 ) {
+    private enum class ActiveBand { NONE, COOLING, HEATING }
+
     private val callingByZone = mutableMapOf<Int, Boolean>()
+    private val activeBandByZone = mutableMapOf<Int, ActiveBand>()
     private val lastFanStageMsByZone = mutableMapOf<Int, Long>()
     private val lastCommandMsByZone = mutableMapOf<Int, Long>()
 
@@ -79,6 +82,7 @@ class VirtualZoneController(
 
         if (!virtualCfg.enabled) {
             callingByZone.remove(zone.zoneId)
+            activeBandByZone.remove(zone.zoneId)
             return VirtualControlOutput(
                 snapshot = VirtualZoneSnapshot(
                     zoneId = zone.zoneId,
@@ -103,6 +107,7 @@ class VirtualZoneController(
         // Stale-sensor safety fallback: restore true target to wall unit and pause control!
         if (effTempF == null) {
             callingByZone.remove(zone.zoneId)
+            activeBandByZone.remove(zone.zoneId)
             val restoreChanges = buildRestoreTargetChanges(zone, virtualCfg)
             return VirtualControlOutput(
                 snapshot = VirtualZoneSnapshot(
@@ -129,6 +134,7 @@ class VirtualZoneController(
         val modeCat = zone.mode?.category ?: ModeCategory.OFF
         if (modeCat == ModeCategory.OFF || modeCat == ModeCategory.FAN) {
             callingByZone[zone.zoneId] = false
+            activeBandByZone[zone.zoneId] = ActiveBand.NONE
             return VirtualControlOutput(
                 snapshot = VirtualZoneSnapshot(
                     zoneId = zone.zoneId,
@@ -150,13 +156,53 @@ class VirtualZoneController(
             )
         }
 
-        val isCooling = modeCat == ModeCategory.COOL || modeCat == ModeCategory.DRY ||
-            (modeCat == ModeCategory.AUTO && effTempF >= virtualCfg.targetAutoCoolF - 0.5)
-        val isHeating = modeCat == ModeCategory.HEAT ||
-            (modeCat == ModeCategory.AUTO && effTempF <= virtualCfg.targetAutoHeatF + 0.5)
+        val prevBand = activeBandByZone[zone.zoneId] ?: ActiveBand.NONE
+        val wasCalling = callingByZone[zone.zoneId] == true
+
+        // Determine active thermal band without dropping out mid-hysteresis in AUTO mode!
+        val band: ActiveBand = when (modeCat) {
+            ModeCategory.COOL, ModeCategory.DRY -> ActiveBand.COOLING
+            ModeCategory.HEAT -> ActiveBand.HEATING
+            ModeCategory.AUTO -> {
+                val coolGap = ThermalMath.exteriorAdjustedHysteresisF(
+                    targetTempF = virtualCfg.targetAutoCoolF.toDouble(),
+                    exteriorTempF = exteriorTempF,
+                    isCooling = true,
+                    mildGapF = virtualCfg.mildGapF,
+                    extremeGapF = virtualCfg.extremeGapF,
+                    enabled = virtualCfg.exteriorHysteresisEnabled,
+                )
+                val heatGap = ThermalMath.exteriorAdjustedHysteresisF(
+                    targetTempF = virtualCfg.targetAutoHeatF.toDouble(),
+                    exteriorTempF = exteriorTempF,
+                    isCooling = false,
+                    mildGapF = virtualCfg.mildGapF,
+                    extremeGapF = virtualCfg.extremeGapF,
+                    enabled = virtualCfg.exteriorHysteresisEnabled,
+                )
+                when {
+                    // Stay in active heating/cooling band through its full hysteresis shutoff threshold
+                    prevBand == ActiveBand.HEATING && wasCalling -> ActiveBand.HEATING
+                    prevBand == ActiveBand.COOLING && wasCalling -> ActiveBand.COOLING
+                    effTempF >= virtualCfg.targetAutoCoolF + coolGap / 2.0 -> ActiveBand.COOLING
+                    effTempF <= virtualCfg.targetAutoHeatF - heatGap / 2.0 -> ActiveBand.HEATING
+                    // Inside deadband: keep whichever band we were last managing so shutoff SP can finish
+                    prevBand != ActiveBand.NONE -> prevBand
+                    else -> ActiveBand.NONE
+                }
+            }
+            else -> ActiveBand.NONE
+        }
+
+        val isCooling = band == ActiveBand.COOLING
+        val isHeating = band == ActiveBand.HEATING
 
         val targetF = when (modeCat) {
-            ModeCategory.AUTO -> if (isCooling) virtualCfg.targetAutoCoolF else virtualCfg.targetAutoHeatF
+            ModeCategory.AUTO -> when (band) {
+                ActiveBand.COOLING -> virtualCfg.targetAutoCoolF
+                ActiveBand.HEATING -> virtualCfg.targetAutoHeatF
+                ActiveBand.NONE -> ((virtualCfg.targetAutoHeatF + virtualCfg.targetAutoCoolF) / 2)
+            }
             else -> virtualCfg.targetTempF
         }
 
@@ -169,22 +215,22 @@ class VirtualZoneController(
             enabled = virtualCfg.exteriorHysteresisEnabled,
         )
         val halfGap = dynamicGap / 2.0
-        val wasCalling = callingByZone[zone.zoneId] == true
 
-        val nowCalling: Boolean = when {
-            isCooling -> when {
+        val nowCalling: Boolean = when (band) {
+            ActiveBand.COOLING -> when {
                 effTempF >= targetF + halfGap -> true
                 effTempF <= targetF - halfGap -> false
-                else -> wasCalling
+                else -> wasCalling && prevBand == ActiveBand.COOLING
             }
-            isHeating -> when {
+            ActiveBand.HEATING -> when {
                 effTempF <= targetF - halfGap -> true
                 effTempF >= targetF + halfGap -> false
-                else -> wasCalling
+                else -> wasCalling && prevBand == ActiveBand.HEATING
             }
-            else -> false
+            ActiveBand.NONE -> false
         }
         callingByZone[zone.zoneId] = nowCalling
+        activeBandByZone[zone.zoneId] = if (nowCalling) band else band
 
         val wallTemp = zone.insideTempF
         val maxOff = virtualCfg.maxWallOffsetF.coerceIn(2, 10)
@@ -205,12 +251,16 @@ class VirtualZoneController(
                 ModeCategory.AUTO -> zone.autoCoolSp
                 else -> zone.coolSp
             }
-            val rawDesired = if (nowCalling) wallTemp - 3 else wallTemp + 3
+            // While calling cool, never command a Wall SP higher than target; when holding, never lower than target
+            val rawDesired = if (nowCalling) minOf(targetF, wallTemp - 3) else maxOf(targetF, wallTemp + 3)
             val safeMin = (targetF - maxOff).coerceAtLeast(zoneConfig.minCoolF)
             val safeMax = (targetF + maxOff).coerceAtMost(zoneConfig.maxCoolF)
             desiredWallSp = rawDesired.coerceIn(safeMin, safeMax)
             if (canSendCommand && desiredWallSp != currentHwSp) {
                 changes[spKey] = desiredWallSp
+                if (modeCat == ModeCategory.AUTO && zone.autoHeatSp > desiredWallSp - 2) {
+                    changes["autoHeat_sp"] = (desiredWallSp - 2).coerceAtLeast(zoneConfig.minHeatF)
+                }
             }
 
             // Dynamic Cooling Output: modulate roof fan speed by demand & humidity!
@@ -234,12 +284,26 @@ class VirtualZoneController(
         } else if (isHeating) {
             val spKey = if (modeCat == ModeCategory.AUTO) "autoHeat_sp" else "heat_sp"
             val currentHwSp = if (modeCat == ModeCategory.AUTO) zone.autoHeatSp else zone.heatSp
-            val rawDesired = if (nowCalling) wallTemp + 3 else wallTemp - 3
+            // While calling heat, never command a Wall SP lower than target; when holding, never higher than target
+            val rawDesired = if (nowCalling) maxOf(targetF, wallTemp + 3) else minOf(targetF, wallTemp - 3)
             val safeMin = (targetF - maxOff).coerceAtLeast(zoneConfig.minHeatF)
             val safeMax = (targetF + maxOff).coerceAtMost(zoneConfig.maxHeatF)
             desiredWallSp = rawDesired.coerceIn(safeMin, safeMax)
             if (canSendCommand && desiredWallSp != currentHwSp) {
                 changes[spKey] = desiredWallSp
+                if (modeCat == ModeCategory.AUTO && zone.autoCoolSp < desiredWallSp + 2) {
+                    changes["autoCool_sp"] = (desiredWallSp + 2).coerceAtMost(zoneConfig.maxCoolF)
+                }
+            }
+        } else if (modeCat == ModeCategory.AUTO) {
+            // Comfortably inside AUTO deadband (neither calling): keep wall SP aligned with true virtual targets
+            if (canSendCommand) {
+                if (zone.autoHeatSp != virtualCfg.targetAutoHeatF) {
+                    changes["autoHeat_sp"] = virtualCfg.targetAutoHeatF.coerceIn(zoneConfig.minHeatF, zoneConfig.maxHeatF)
+                }
+                if (zone.autoCoolSp != virtualCfg.targetAutoCoolF) {
+                    changes["autoCool_sp"] = virtualCfg.targetAutoCoolF.coerceIn(zoneConfig.minCoolF, zoneConfig.maxCoolF)
+                }
             }
         }
 
@@ -282,6 +346,24 @@ class VirtualZoneController(
             ),
             changesToSend = changes,
         )
+    }
+
+    /**
+     * Build wall-thermostat setpoint changes that cleanly restore the user's true virtual targets
+     * (used on stale-sensor fallback, disable, or polite BLE background disconnect).
+     */
+    fun buildRestoreTargetChanges(
+        zone: ZoneStatus,
+        cfg: ZoneVirtualControlConfig,
+    ): Map<String, Any> = when (zone.mode?.category) {
+        ModeCategory.COOL -> if (zone.coolSp != cfg.targetTempF) mapOf("cool_sp" to cfg.targetTempF) else emptyMap()
+        ModeCategory.HEAT -> if (zone.heatSp != cfg.targetTempF) mapOf("heat_sp" to cfg.targetTempF) else emptyMap()
+        ModeCategory.DRY -> if (zone.drySp != cfg.targetTempF) mapOf("dry_sp" to cfg.targetTempF) else emptyMap()
+        ModeCategory.AUTO -> buildMap {
+            if (zone.autoHeatSp != cfg.targetAutoHeatF) put("autoHeat_sp", cfg.targetAutoHeatF)
+            if (zone.autoCoolSp != cfg.targetAutoCoolF) put("autoCool_sp", cfg.targetAutoCoolF)
+        }
+        else -> emptyMap()
     }
 
     /**
@@ -331,20 +413,6 @@ class VirtualZoneController(
         }
     }
 
-    private fun buildRestoreTargetChanges(
-        zone: ZoneStatus,
-        cfg: ZoneVirtualControlConfig,
-    ): Map<String, Any> = when (zone.mode?.category) {
-        ModeCategory.COOL -> if (zone.coolSp != cfg.targetTempF) mapOf("cool_sp" to cfg.targetTempF) else emptyMap()
-        ModeCategory.HEAT -> if (zone.heatSp != cfg.targetTempF) mapOf("heat_sp" to cfg.targetTempF) else emptyMap()
-        ModeCategory.DRY -> if (zone.drySp != cfg.targetTempF) mapOf("dry_sp" to cfg.targetTempF) else emptyMap()
-        ModeCategory.AUTO -> buildMap {
-            if (zone.autoHeatSp != cfg.targetAutoHeatF) put("autoHeat_sp", cfg.targetAutoHeatF)
-            if (zone.autoCoolSp != cfg.targetAutoCoolF) put("autoCool_sp", cfg.targetAutoCoolF)
-        }
-        else -> emptyMap()
-    }
-
     fun aggregateTemps(readings: List<BtSensorReading>, mode: MultiSensorAggregation): Double? {
         val temps = readings.mapNotNull { it.tempF }
         if (temps.isEmpty()) return null
@@ -358,10 +426,12 @@ class VirtualZoneController(
     fun reset(zoneId: Int? = null) {
         if (zoneId == null) {
             callingByZone.clear()
+            activeBandByZone.clear()
             lastFanStageMsByZone.clear()
             lastCommandMsByZone.clear()
         } else {
             callingByZone.remove(zoneId)
+            activeBandByZone.remove(zoneId)
             lastFanStageMsByZone.remove(zoneId)
             lastCommandMsByZone.remove(zoneId)
         }

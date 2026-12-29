@@ -18,6 +18,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -199,11 +200,12 @@ fun TemperatureDialCard(
                     )
                 }
                 if (zone.isElectricHeatLockout) {
+                    val isElectricOrHpMode = zone.modeNum in setOf(5, 7, 9, 10, 12)
                     Text(
-                        text = "• EH Lockout",
+                        text = if (isElectricOrHpMode) "• EH Lockout" else "• HP Locked (Cold OAT)",
                         style = MaterialTheme.typography.labelSmall,
-                        color = WarnGold,
-                        fontWeight = FontWeight.SemiBold,
+                        color = if (isElectricOrHpMode) WarnGold else MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontWeight = if (isElectricOrHpMode) FontWeight.SemiBold else FontWeight.Normal,
                     )
                 }
                 virtualSnapshot?.co2Ppm?.let { co2 ->
@@ -346,10 +348,15 @@ private fun CompactAutoTargetCard(
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                val btnColors = IconButtonDefaults.filledTonalIconButtonColors(
+                    containerColor = accent.copy(alpha = 0.22f),
+                    contentColor = accent,
+                )
                 FilledTonalIconButton(
                     onClick = onDecrement,
                     modifier = Modifier.size(42.dp),
                     shape = CircleShape,
+                    colors = btnColors,
                 ) {
                     Icon(Icons.Rounded.Remove, contentDescription = "Decrease $label", modifier = Modifier.size(22.dp))
                 }
@@ -357,6 +364,7 @@ private fun CompactAutoTargetCard(
                     onClick = onIncrement,
                     modifier = Modifier.size(42.dp),
                     shape = CircleShape,
+                    colors = btnColors,
                 ) {
                     Icon(Icons.Rounded.Add, contentDescription = "Increase $label", modifier = Modifier.size(22.dp))
                 }
