@@ -79,6 +79,9 @@ class VirtualZoneController(
         exteriorOatStagnant: Boolean = false,
         systemPower: Boolean? = null,
         autoModeDeadbandF: Int = EasyTouchConstants.AUTO_DEADBAND_F,
+        isThermostatConnected: Boolean = true,
+        activeConnectionStartedAtMs: Long? = null,
+        automationLock: ZoneAutomationLock? = null,
     ): VirtualControlOutput = synchronized(lock) {
         val now = clockMs()
         val deadband = autoModeDeadbandF.coerceIn(1, 10)
@@ -91,6 +94,12 @@ class VirtualZoneController(
         val effTempF = aggregatedTempF?.let {
             if (virtualCfg.useEffectiveTemp) ThermalMath.effectiveTempF(it, aggregatedHum) else it
         }
+
+        // Sensor offline duration is strictly counted from active thermostat connection time
+        // so reconnecting or foregrounding never fires false "BT Sensor Offline" alerts!
+        val connectionElapsedMs = activeConnectionStartedAtMs?.let { (now - it).coerceAtLeast(0L) }
+        val withinConnectionGrace = !isThermostatConnected ||
+            (connectionElapsedMs != null && connectionElapsedMs < staleTimeoutMs)
 
         if (!virtualCfg.enabled) {
             callingByZone.remove(zone.zoneId)
@@ -111,7 +120,7 @@ class VirtualZoneController(
                     commandedWallSpF = null,
                     dynamicFanLabel = null,
                     sensorCount = freshReadings.size,
-                    isStale = zoneReadings.isNotEmpty() && freshReadings.isEmpty(),
+                    isStale = !withinConnectionGrace && zoneReadings.isNotEmpty() && freshReadings.isEmpty(),
                     summary = "Monitoring only",
                 ),
             )
@@ -137,25 +146,76 @@ class VirtualZoneController(
                     commandedWallSpF = null,
                     dynamicFanLabel = null,
                     sensorCount = freshReadings.size,
-                    isStale = zoneReadings.isNotEmpty() && freshReadings.isEmpty(),
+                    isStale = false,
                     summary = "System is Off",
                 ),
                 changesToSend = emptyMap(),
             )
         }
 
+        // Yield cleanly when a Sensor Automation rule currently owns this zone's HVAC mode
+        if (automationLock?.ownsMode == true) {
+            callingByZone.remove(zone.zoneId)
+            activeBandByZone.remove(zone.zoneId)
+            lastTransitionMsByZone.remove(zone.zoneId)
+            return VirtualControlOutput(
+                snapshot = VirtualZoneSnapshot(
+                    zoneId = zone.zoneId,
+                    remoteTempF = aggregatedTempF,
+                    remoteHumidity = aggregatedHum,
+                    effectiveTempF = effTempF,
+                    exteriorTempF = exteriorTempF,
+                    co2Ppm = aggregatedCo2,
+                    radonBqM3 = aggregatedRadon,
+                    pressureHpa = aggregatedPres,
+                    activeGapF = virtualCfg.mildGapF,
+                    demandState = VirtualDemandState.INACTIVE,
+                    commandedWallSpF = null,
+                    dynamicFanLabel = null,
+                    sensorCount = freshReadings.size,
+                    isStale = false,
+                    summary = "Paused · ${automationLock.summary}",
+                ),
+                changesToSend = emptyMap(),
+            )
+        }
+
         // Stale-sensor safety fallback: restore true target to wall unit and pause control!
-        // During the first 60s after app launch/foreground, passive BLE sensors (e.g. Aranet) may
-        // not have emitted a new advertisement yet (scanner cache may still hold older pre-background
-        // readings) — ignore readings older than warmupStart during the 60s grace window!
+        // Only declare a sensor offline after the full staleTimeoutMs has elapsed DURING an active
+        // thermostat connection (plus the 60s legacy startup warmup fallback when connection time
+        // is not supplied), preventing false "BT Sensor Offline" alerts right after connecting.
         if (effTempF == null) {
+            if (!isThermostatConnected) {
+                return VirtualControlOutput(
+                    snapshot = VirtualZoneSnapshot(
+                        zoneId = zone.zoneId,
+                        remoteTempF = null,
+                        remoteHumidity = aggregatedHum,
+                        effectiveTempF = null,
+                        exteriorTempF = exteriorTempF,
+                        co2Ppm = aggregatedCo2,
+                        radonBqM3 = aggregatedRadon,
+                        pressureHpa = aggregatedPres,
+                        activeGapF = virtualCfg.mildGapF,
+                        demandState = VirtualDemandState.INACTIVE,
+                        commandedWallSpF = null,
+                        dynamicFanLabel = null,
+                        sensorCount = 0,
+                        isStale = false,
+                        summary = "Waiting for thermostat link…",
+                    ),
+                    changesToSend = emptyMap(),
+                )
+            }
             val warmupStart = warmupStartMsByZone.getOrPut(zone.zoneId) { lastWarmupMarkMs ?: now }
             val hasPostWarmupReading = zoneReadings.any { it.timestampMs >= warmupStart }
-            val inStartupWarmup = freshReadings.isEmpty() &&
+            val inLegacyStartupWarmup = activeConnectionStartedAtMs == null &&
+                freshReadings.isEmpty() &&
                 !hasPostWarmupReading &&
                 warmupStart > Long.MIN_VALUE / 4 &&
                 (now - warmupStart) in 0L until STARTUP_WARMUP_GRACE_MS
-            if (inStartupWarmup) {
+            val inConnectionWarmup = connectionElapsedMs != null && connectionElapsedMs < staleTimeoutMs
+            if (inConnectionWarmup || inLegacyStartupWarmup) {
                 return VirtualControlOutput(
                     snapshot = VirtualZoneSnapshot(
                         zoneId = zone.zoneId,
@@ -496,7 +556,7 @@ class VirtualZoneController(
                 }
             }
 
-            if (virtualCfg.dynamicCoolingFan && isCooling && nowCalling) {
+            if (virtualCfg.dynamicCoolingFan && isCooling && nowCalling && automationLock?.ownsFan != true) {
                 val fanChange = computeDynamicCoolingFan(
                     zone = zone,
                     zoneConfig = zoneConfig,
@@ -534,7 +594,7 @@ class VirtualZoneController(
             }
 
             // Dynamic Cooling Output: modulate roof fan speed by demand & humidity!
-            if (virtualCfg.dynamicCoolingFan && nowCalling && modeCat != ModeCategory.DRY) {
+            if (virtualCfg.dynamicCoolingFan && nowCalling && modeCat != ModeCategory.DRY && automationLock?.ownsFan != true) {
                 val fanChange = computeDynamicCoolingFan(
                     zone = zone,
                     zoneConfig = zoneConfig,
@@ -589,7 +649,11 @@ class VirtualZoneController(
             if (dwellHoldNote != null) append(" · $dwellHoldNote")
             if (exteriorOatStagnant && virtualCfg.exteriorHysteresisEnabled) append(" (OAT stagnant)")
             if (desiredWallSp != null) append(" · Wall SP ${desiredWallSp}°F")
-            if (dynamicFanLabel != null) append(" · Fan $dynamicFanLabel")
+            if (automationLock?.ownsFan == true) {
+                append(" · Fan held by Automation")
+            } else if (dynamicFanLabel != null) {
+                append(" · Fan $dynamicFanLabel")
+            }
         }
 
         return VirtualControlOutput(

@@ -482,6 +482,7 @@ class OatFanSweepCoordinator(
         oatSnapshots: Map<Int, ZoneOatSnapshot>,
         config: OatAirflowConfig,
         hasBtExterior: Boolean,
+        lockedZoneIds: Set<Int> = emptySet(),
     ): OatSweepAction? = synchronized(lock) {
         val now = monotonicNowLocked()
 
@@ -574,6 +575,12 @@ class OatFanSweepCoordinator(
                 )
             }
             val state = z.activeState(status.systemPower)
+            if (zId in lockedZoneIds) {
+                return OatSweepAction.SkippedAlreadyActive(
+                    zoneId = zId,
+                    reason = "Zone ${zId + 1} is held by Sensor Automation — skipped Fan-Only sweep",
+                )
+            }
             if (state == HvacActiveState.HEATING || state == HvacActiveState.COOLING || state == HvacActiveState.CYCLE_DELAY) {
                 return OatSweepAction.SkippedAlreadyActive(
                     zoneId = zId,
@@ -597,7 +604,8 @@ class OatFanSweepCoordinator(
             if (!hasRawOat) continue
             if (snap?.isPurgedFresh == true || snap?.isAirflowActive == true) continue
 
-            // Never interrupt active cooling/heating/cycle-delay!
+            // Never interrupt active cooling/heating/cycle-delay or active sensor automations!
+            if (zId in lockedZoneIds) continue
             val state = z.activeState(status.systemPower)
             if (state != HvacActiveState.STANDBY && state != HvacActiveState.OFF) continue
 

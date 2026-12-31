@@ -9,6 +9,7 @@ import dev.easytouch.rv.protocol.ZoneConfig
 import dev.easytouch.rv.sensors.AssignedBtSensor
 import dev.easytouch.rv.sensors.DriftAlertConfig
 import dev.easytouch.rv.sensors.OatAirflowConfig
+import dev.easytouch.rv.sensors.SensorAutomationRule
 import dev.easytouch.rv.sensors.ZoneVirtualControlConfig
 import kotlinx.serialization.Serializable
 
@@ -75,6 +76,7 @@ data class AppPreferences(
     val autoSyncClockOnConnect: Boolean = true,
     val autoModeDeadbandF: Int = EasyTouchConstants.AUTO_DEADBAND_F,
     val assignedSensors: List<AssignedBtSensor> = emptyList(),
+    val sensorAutomations: List<SensorAutomationRule> = emptyList(),
     val driftAlertConfig: DriftAlertConfig = DriftAlertConfig(),
     val oatAirflowConfig: OatAirflowConfig = OatAirflowConfig(),
     val mobConfig: MobConfig = MobConfig(),

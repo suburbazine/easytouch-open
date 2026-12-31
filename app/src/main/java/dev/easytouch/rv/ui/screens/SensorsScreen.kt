@@ -4,6 +4,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -16,6 +18,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Air
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.NotificationsActive
@@ -56,9 +60,16 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.easytouch.rv.protocol.EasyTouchConstants
+import dev.easytouch.rv.protocol.EasyTouchMode
 import dev.easytouch.rv.sensors.AssignedBtSensor
+import dev.easytouch.rv.sensors.AutomationActionType
+import dev.easytouch.rv.sensors.AutomationMetric
+import dev.easytouch.rv.sensors.AutomationRuleState
+import dev.easytouch.rv.sensors.AutomationSensorScope
 import dev.easytouch.rv.sensors.BtSensorReading
 import dev.easytouch.rv.sensors.MultiSensorAggregation
+import dev.easytouch.rv.sensors.SensorAutomationPresets
+import dev.easytouch.rv.sensors.SensorAutomationRule
 import dev.easytouch.rv.sensors.SensorBrand
 import dev.easytouch.rv.sensors.SensorRole
 import dev.easytouch.rv.sensors.ThermalMath
@@ -73,9 +84,10 @@ import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
 private enum class SensorSubTab(val label: String) {
-    SENSORS("BT Sensors"),
-    VIRTUAL("Zone Control"),
-    ALERTS("Drift Alerts"),
+    SENSORS("Sensors"),
+    VIRTUAL("Zones"),
+    RULES("Rules"),
+    ALERTS("Alerts"),
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -89,6 +101,7 @@ fun SensorsScreen(
 ) {
     var subTab by rememberSaveable { mutableStateOf(SensorSubTab.SENSORS) }
     var editingSensor by remember { mutableStateOf<AssignedBtSensor?>(null) }
+    var editingRule by remember { mutableStateOf<SensorAutomationRule?>(null) }
 
     DisposableEffect(state.hasBlePermissions) {
         if (state.hasBlePermissions) {
@@ -134,6 +147,11 @@ fun SensorsScreen(
                 onEditSensor = { editingSensor = it },
             )
             SensorSubTab.VIRTUAL -> VirtualZoneControlSection(state, viewModel)
+            SensorSubTab.RULES -> SensorAutomationsSection(
+                state = state,
+                viewModel = viewModel,
+                onEditRule = { editingRule = it },
+            )
             SensorSubTab.ALERTS -> DriftAlertsConfigSection(state, viewModel, onRequestNotificationPermission)
         }
 
@@ -148,6 +166,18 @@ fun SensorsScreen(
             onSave = { updated ->
                 viewModel.upsertAssignedSensor(updated)
                 editingSensor = null
+            },
+        )
+    }
+
+    editingRule?.let { initialRule ->
+        AutomationRuleEditorDialog(
+            initial = initialRule,
+            state = state,
+            onDismiss = { editingRule = null },
+            onSave = { updated ->
+                viewModel.upsertSensorAutomation(updated)
+                editingRule = null
             },
         )
     }
@@ -254,7 +284,7 @@ private fun SensorDiscoverySection(
                                             live.pressureHpa?.let { add(String.format("%.0f hPa", it)) }
                                             live.batteryPercent?.let { add("Bat $it%") }
                                         }
-                                        "${parts.joinToString(" · ")} (${ageSec}s ago)"
+                                        "${parts.joinToString(" · ")} (${formatAgeSec(ageSec ?: 0L)})"
                                     }
                                 } else {
                                     "Waiting for BLE broadcast… (${sensor.mac})"
@@ -853,7 +883,10 @@ private fun DriftAlertsConfigSection(
                 var staleSensorDraft by remember(cfg.staleSensorMinutes) {
                     mutableFloatStateOf(cfg.staleSensorMinutes.toFloat())
                 }
-                Text("Stale BT Sensor Fallback Timeout: ${staleSensorDraft.roundToInt()} min", style = MaterialTheme.typography.labelSmall)
+                Text(
+                    "Stale BT Sensor Fallback Timeout: ${staleSensorDraft.roundToInt()} min (counted only while thermostat is connected)",
+                    style = MaterialTheme.typography.labelSmall,
+                )
                 Slider(
                     value = staleSensorDraft,
                     onValueChange = { staleSensorDraft = it },
@@ -972,6 +1005,542 @@ private fun SimpleSwitchRow(
         }
         Switch(checked = checked, onCheckedChange = onCheckedChange)
     }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SensorAutomationsSection(
+    state: ThermostatUiState,
+    viewModel: ThermostatViewModel,
+    onEditRule: (SensorAutomationRule) -> Unit,
+) {
+    val prefs = state.preferences
+    val rules = prefs.sensorAutomations
+    val statusById = state.automationRuleStatuses.associateBy { it.ruleId }
+    val activeDev = state.activeThermostat
+    val useC = prefs.useCelsius
+    val radonPci = prefs.driftAlertConfig.radonUsePciL
+
+    // 1. Header & One-Tap Presets Card
+    Surface(
+        shape = RoundedCornerShape(22.dp),
+        color = MaterialTheme.colorScheme.surface,
+        tonalElevation = 2.dp,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Rounded.Air, contentDescription = null, tint = CoolCyan)
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    "Sensor-Driven System Rules",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+            Text(
+                "Let CO₂, Radon, Humidity, Dew Point, or Temperature sensors automatically ramp roof A/C fans (Low → Med → High), run Fan-Only ventilation, dehumidify, or switch HVAC modes — restoring your prior settings once levels clear.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            Text("Quick Presets", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                OutlinedButton(onClick = {
+                    onEditRule(
+                        SensorAutomationPresets.co2MitigationFan(
+                            warningPpm = prefs.driftAlertConfig.highCo2Ppm,
+                        ),
+                    )
+                }) {
+                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("CO₂ Fan (Low→High)")
+                }
+                OutlinedButton(onClick = {
+                    onEditRule(
+                        SensorAutomationPresets.radonVentilationFan(
+                            warningBqM3 = prefs.driftAlertConfig.radonWarningBqM3,
+                            criticalBqM3 = prefs.driftAlertConfig.radonCriticalBqM3,
+                        ),
+                    )
+                }) {
+                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Radon Fan")
+                }
+                OutlinedButton(onClick = {
+                    onEditRule(SensorAutomationPresets.humidityDehumidify())
+                }) {
+                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Humidity Dry")
+                }
+                OutlinedButton(onClick = {
+                    onEditRule(
+                        SensorAutomationPresets.overheatSafetyCool(
+                            triggerTempF = prefs.driftAlertConfig.overheatAlertF.toDouble(),
+                        ),
+                    )
+                }) {
+                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Overheat Cool")
+                }
+                Button(onClick = {
+                    onEditRule(
+                        SensorAutomationRule(
+                            id = "rule_${System.currentTimeMillis()}",
+                            name = "Custom Sensor Rule",
+                        ),
+                    )
+                }) {
+                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Custom Rule")
+                }
+            }
+        }
+    }
+
+    // 2. Configured Rules List
+    if (rules.isEmpty()) {
+        Surface(
+            shape = RoundedCornerShape(20.dp),
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 1.dp,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(
+                "No automation rules yet. Tap a preset above (like 'CO₂ Fan (Low→High)') to ramp your A/C fan automatically as CO₂ climbs toward warning.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(16.dp),
+            )
+        }
+    } else {
+        for (rule in rules) {
+            val st = statusById[rule.id]
+            val badgeColor = when (st?.state) {
+                AutomationRuleState.ACTIVE -> CoolCyan
+                AutomationRuleState.SNOOZED -> WarnGold
+                AutomationRuleState.NO_SENSOR, AutomationRuleState.PAUSED_SYSTEM_OFF -> WarnGold
+                AutomationRuleState.MONITORING -> BleEmerald
+                else -> MaterialTheme.colorScheme.onSurfaceVariant
+            }
+            val zonesText = if (rule.targetZoneIds.isEmpty()) {
+                "All Zones"
+            } else {
+                rule.targetZoneIds.joinToString(", ") { activeDev?.zoneLabel(it) ?: "Zone ${it + 1}" }
+            }
+            val sourceText = when (rule.sensorScope) {
+                AutomationSensorScope.SPECIFIC_SENSOR -> prefs.assignedSensors
+                    .firstOrNull { it.mac.equals(rule.sensorMac, ignoreCase = true) }?.customName
+                    ?: rule.sensorMac ?: "Specific Sensor"
+                else -> rule.sensorScope.label
+            }
+            val startStr = rule.formatValue(rule.startThreshold, useC, radonPci)
+            val highStr = rule.formatValue(rule.highThreshold, useC, radonPci)
+            val clearStr = rule.formatValue(rule.clearThreshold(), useC, radonPci)
+            val thresholdDesc = if (rule.action == AutomationActionType.VARIABLE_FAN || rule.action == AutomationActionType.FAN_ONLY_VENT) {
+                "Low $startStr → High $highStr · Clear $clearStr"
+            } else {
+                val op = if (rule.metric.isLowerTriggered) "≤" else "≥"
+                "Trigger $op $startStr · Clear $clearStr"
+            }
+
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = when (st?.state) {
+                    AutomationRuleState.ACTIVE -> BorderStroke(1.5.dp, CoolCyan.copy(alpha = 0.7f))
+                    AutomationRuleState.SNOOZED -> BorderStroke(1.dp, WarnGold.copy(alpha = 0.6f))
+                    else -> null
+                },
+                tonalElevation = 2.dp,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text(
+                                text = rule.name,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = "${rule.metric.label} · ${rule.action.shortLabel} · $zonesText",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(
+                            checked = rule.enabled,
+                            onCheckedChange = { on -> viewModel.setSensorAutomationEnabled(rule.id, on) },
+                        )
+                    }
+
+                    if (st != null) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = badgeColor.copy(alpha = 0.14f),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = "${st.state.label}: ${st.summary}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = badgeColor,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = "$thresholdDesc · Source: $sourceText",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            when (st?.state) {
+                                AutomationRuleState.ACTIVE -> {
+                                    OutlinedButton(onClick = { viewModel.snoozeSensorAutomation(rule.id, 15) }) {
+                                        Text("Pause 15m")
+                                    }
+                                }
+                                AutomationRuleState.SNOOZED -> {
+                                    Button(onClick = { viewModel.resumeSensorAutomation(rule.id) }) {
+                                        Text("Resume")
+                                    }
+                                }
+                                else -> Unit
+                            }
+                        }
+                        Row {
+                            IconButton(onClick = { onEditRule(rule) }) {
+                                Icon(Icons.Rounded.Edit, contentDescription = "Edit rule")
+                            }
+                            IconButton(onClick = { viewModel.removeSensorAutomation(rule.id) }) {
+                                Icon(Icons.Rounded.Delete, contentDescription = "Delete rule")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AutomationRuleEditorDialog(
+    initial: SensorAutomationRule,
+    state: ThermostatUiState,
+    onDismiss: () -> Unit,
+    onSave: (SensorAutomationRule) -> Unit,
+) {
+    val useC = state.preferences.useCelsius
+    val radonPci = state.preferences.driftAlertConfig.radonUsePciL
+    val assignedSensors = state.preferences.assignedSensors
+    val zoneIds = state.status?.sortedZoneIds?.ifEmpty { listOf(0) } ?: listOf(0, 1, 2)
+
+    var name by remember(initial.id) { mutableStateOf(initial.name) }
+    var metric by remember(initial.id) { mutableStateOf(initial.metric) }
+    var scope by remember(initial.id) { mutableStateOf(initial.sensorScope) }
+    var sensorMac by remember(initial.id) { mutableStateOf(initial.sensorMac ?: assignedSensors.firstOrNull()?.mac) }
+    var action by remember(initial.id) { mutableStateOf(initial.action) }
+    var startVal by remember(initial.id) { mutableFloatStateOf(initial.startThreshold.toFloat()) }
+    var highVal by remember(initial.id) { mutableFloatStateOf(initial.highThreshold.toFloat()) }
+    var hystVal by remember(initial.id) { mutableFloatStateOf(initial.clearHysteresis.toFloat()) }
+    var targetZones by remember(initial.id) { mutableStateOf(initial.targetZoneIds.toSet()) }
+    var allowWakeOff by remember(initial.id) { mutableStateOf(initial.allowWakeOffZone) }
+    var restoreOnClear by remember(initial.id) { mutableStateOf(initial.restoreOnClear) }
+    var stepDwellSec by remember(initial.id) { mutableFloatStateOf(initial.stepDownDwellSeconds.toFloat()) }
+    var forceModeCode by remember(initial.id) { mutableStateOf(initial.forceModeCode ?: EasyTouchMode.COOL.code) }
+    var useForceSp by remember(initial.id) { mutableStateOf(initial.forceSetpointF != null) }
+    var forceSpF by remember(initial.id) { mutableFloatStateOf((initial.forceSetpointF ?: 74).toFloat()) }
+
+    val (sliderRange, hystRange, stepRound) = when (metric) {
+        AutomationMetric.CO2_PPM -> Triple(500f..2500f, 50f..400f, 25f)
+        AutomationMetric.RADON_BQ_M3 -> Triple(30f..350f, 5f..60f, 5f)
+        AutomationMetric.HUMIDITY_RH -> Triple(40f..95f, 2f..20f, 1f)
+        AutomationMetric.DEW_POINT_F -> Triple(45f..80f, 1f..10f, 1f)
+        AutomationMetric.TEMP_HIGH_F -> Triple(65f..105f, 1f..10f, 1f)
+        AutomationMetric.TEMP_LOW_F -> Triple(32f..68f, 1f..10f, 1f)
+    }
+
+    fun roundToStep(v: Float, step: Float): Float = (v / step).roundToInt() * step
+
+    val isVariableFan = action == AutomationActionType.VARIABLE_FAN || action == AutomationActionType.FAN_ONLY_VENT
+    val previewStart = roundToStep(startVal.coerceIn(sliderRange), stepRound).toDouble()
+    val previewHigh = roundToStep(highVal.coerceIn(sliderRange), stepRound).toDouble()
+    val previewHyst = roundToStep(hystVal.coerceIn(hystRange), stepRound.coerceAtMost(10f)).toDouble()
+    val previewClear = if (metric.isLowerTriggered) previewStart + previewHyst else previewStart - previewHyst
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Configure Sensor Automation") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("Rule Name") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                Text("Trigger Metric", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    AutomationMetric.entries.forEach { m ->
+                        FilterChip(
+                            selected = metric == m,
+                            onClick = {
+                                if (metric != m) {
+                                    metric = m
+                                    when (m) {
+                                        AutomationMetric.CO2_PPM -> { startVal = 850f; highVal = 1200f; hystVal = 100f }
+                                        AutomationMetric.RADON_BQ_M3 -> { startVal = 75f; highVal = 148f; hystVal = 18f }
+                                        AutomationMetric.HUMIDITY_RH -> { startVal = 68f; highVal = 82f; hystVal = 8f }
+                                        AutomationMetric.DEW_POINT_F -> { startVal = 62f; highVal = 70f; hystVal = 4f }
+                                        AutomationMetric.TEMP_HIGH_F -> { startVal = 85f; highVal = 92f; hystVal = 4f }
+                                        AutomationMetric.TEMP_LOW_F -> { startVal = 45f; highVal = 38f; hystVal = 4f }
+                                    }
+                                }
+                            },
+                            label = { Text(m.label, style = MaterialTheme.typography.labelSmall) },
+                        )
+                    }
+                }
+
+                Text("System Action", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    AutomationActionType.entries.forEach { act ->
+                        FilterChip(
+                            selected = action == act,
+                            onClick = { action = act },
+                            label = { Text(act.shortLabel, style = MaterialTheme.typography.labelSmall) },
+                        )
+                    }
+                }
+
+                if (action == AutomationActionType.FORCE_MODE) {
+                    Text("Target Mode", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(
+                            EasyTouchMode.COOL,
+                            EasyTouchMode.FURNACE,
+                            EasyTouchMode.AUTO_FURNACE,
+                            EasyTouchMode.FAN_ONLY,
+                            EasyTouchMode.DRY,
+                            EasyTouchMode.OFF,
+                        ).forEach { m ->
+                            FilterChip(
+                                selected = forceModeCode == m.code,
+                                onClick = { forceModeCode = m.code },
+                                label = { Text(m.shortName, style = MaterialTheme.typography.labelSmall) },
+                            )
+                        }
+                    }
+                    if (forceModeCode in setOf(EasyTouchMode.COOL.code, EasyTouchMode.FURNACE.code, EasyTouchMode.DRY.code)) {
+                        SimpleSwitchRow(
+                            title = "Set target temperature",
+                            subtitle = if (useForceSp) "Command ${EasyTouchConstants.formatTemperature(forceSpF.roundToInt(), useC)}" else "Keep zone's current setpoint",
+                            checked = useForceSp,
+                            onCheckedChange = { useForceSp = it },
+                        )
+                        if (useForceSp) {
+                            Slider(
+                                value = forceSpF,
+                                onValueChange = { forceSpF = it },
+                                valueRange = 55f..85f,
+                                steps = 29,
+                            )
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+
+                val startLabel = if (isVariableFan) {
+                    "Start (Low Fan): ${SensorAutomationRule.formatMetricValue(metric, previewStart, useC, radonPci)}"
+                } else {
+                    "Trigger Threshold: ${SensorAutomationRule.formatMetricValue(metric, previewStart, useC, radonPci)}"
+                }
+                Text(startLabel, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Medium)
+                Slider(
+                    value = startVal.coerceIn(sliderRange),
+                    onValueChange = { startVal = it },
+                    valueRange = sliderRange,
+                )
+
+                if (isVariableFan) {
+                    Text(
+                        "Peak (High Fan / Warning): ${SensorAutomationRule.formatMetricValue(metric, previewHigh, useC, radonPci)}",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Slider(
+                        value = highVal.coerceIn(sliderRange),
+                        onValueChange = { highVal = it },
+                        valueRange = sliderRange,
+                    )
+                    val span = previewHigh - previewStart
+                    if ((!metric.isLowerTriggered && span > 0) || (metric.isLowerTriggered && span < 0)) {
+                        val medPt = previewStart + span * 0.35
+                        val highPt = previewStart + span * 0.75
+                        Text(
+                            "3-speed curve: Low ${SensorAutomationRule.formatMetricValue(metric, previewStart, useC, radonPci)} · " +
+                                "Med ${SensorAutomationRule.formatMetricValue(metric, medPt, useC, radonPci)} · " +
+                                "High ${SensorAutomationRule.formatMetricValue(metric, highPt, useC, radonPci)}+",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = CoolCyan,
+                        )
+                    }
+                }
+
+                Text(
+                    "Clear Margin: ${SensorAutomationRule.formatMetricValue(metric, previewHyst, useC, radonPci)} (clears at ${SensorAutomationRule.formatMetricValue(metric, previewClear, useC, radonPci)})",
+                    style = MaterialTheme.typography.labelSmall,
+                )
+                Slider(
+                    value = hystVal.coerceIn(hystRange),
+                    onValueChange = { hystVal = it },
+                    valueRange = hystRange,
+                )
+
+                Text("Sensor Source", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    AutomationSensorScope.entries.forEach { sc ->
+                        FilterChip(
+                            selected = scope == sc,
+                            onClick = { scope = sc },
+                            label = { Text(sc.label, style = MaterialTheme.typography.labelSmall) },
+                        )
+                    }
+                }
+                if (scope == AutomationSensorScope.SPECIFIC_SENSOR && assignedSensors.isNotEmpty()) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        assignedSensors.forEach { s ->
+                            FilterChip(
+                                selected = sensorMac.equals(s.mac, ignoreCase = true),
+                                onClick = { sensorMac = s.mac },
+                                label = { Text(s.customName, style = MaterialTheme.typography.labelSmall) },
+                            )
+                        }
+                    }
+                }
+
+                Text("Target Zones", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FilterChip(
+                        selected = targetZones.isEmpty(),
+                        onClick = { targetZones = emptySet() },
+                        label = { Text("All Zones", style = MaterialTheme.typography.labelSmall) },
+                    )
+                    zoneIds.forEach { z ->
+                        val label = state.activeThermostat?.zoneLabel(z) ?: "Zone ${z + 1}"
+                        val sel = z in targetZones
+                        FilterChip(
+                            selected = sel,
+                            onClick = {
+                                targetZones = if (sel) targetZones - z else targetZones + z
+                            },
+                            label = { Text(label, style = MaterialTheme.typography.labelSmall) },
+                        )
+                    }
+                }
+
+                if (isVariableFan) {
+                    Text(
+                        "Step-Down Anti-Hunt Dwell: ${stepDwellSec.roundToInt()}s",
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                    Slider(
+                        value = stepDwellSec.coerceIn(30f, 300f),
+                        onValueChange = { stepDwellSec = it },
+                        valueRange = 30f..300f,
+                        steps = 8,
+                    )
+                }
+
+                SimpleSwitchRow(
+                    title = "Wake Off zones",
+                    subtitle = "If a target zone is Off, switch to Fan-Only (and turn Off again when cleared)",
+                    checked = allowWakeOff,
+                    onCheckedChange = { allowWakeOff = it },
+                )
+
+                SimpleSwitchRow(
+                    title = "Restore prior state on clear",
+                    subtitle = "Automatically return each zone to its original mode & fan speed",
+                    checked = restoreOnClear,
+                    onCheckedChange = { restoreOnClear = it },
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                val safeHigh = if (isVariableFan) {
+                    if (metric.isLowerTriggered) minOf(previewHigh, previewStart)
+                    else maxOf(previewHigh, previewStart)
+                } else {
+                    previewHigh
+                }
+                onSave(
+                    initial.copy(
+                        name = name.trim().ifEmpty { "${metric.label} ${action.shortLabel}" },
+                        metric = metric,
+                        sensorScope = scope,
+                        sensorMac = if (scope == AutomationSensorScope.SPECIFIC_SENSOR) sensorMac else null,
+                        targetZoneIds = targetZones.sorted(),
+                        action = action,
+                        startThreshold = previewStart,
+                        highThreshold = safeHigh,
+                        clearHysteresis = previewHyst.coerceAtLeast(1.0),
+                        stepDownDwellSeconds = stepDwellSec.roundToInt().coerceIn(30, 300),
+                        allowWakeOffZone = allowWakeOff,
+                        restoreOnClear = restoreOnClear,
+                        forceModeCode = if (action == AutomationActionType.FORCE_MODE) forceModeCode else null,
+                        forceSetpointF = if (action == AutomationActionType.FORCE_MODE && useForceSp) forceSpF.roundToInt() else null,
+                    ),
+                )
+            }) { Text("Save") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+    )
+}
+
+private fun formatAgeSec(ageSec: Long): String = when {
+    ageSec < 60L -> "${ageSec}s ago"
+    ageSec < 3600L -> "${ageSec / 60L}m ago"
+    else -> "${ageSec / 3600L}h ${(ageSec % 3600L) / 60L}m ago"
 }
 
 private fun formatTempDouble(tempF: Double, useCelsius: Boolean): String =

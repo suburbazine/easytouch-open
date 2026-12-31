@@ -28,9 +28,13 @@ import dev.easytouch.rv.sensors.OatAirflowTracker
 import dev.easytouch.rv.sensors.OatFanSweepCoordinator
 import dev.easytouch.rv.sensors.OatSweepAction
 import dev.easytouch.rv.sensors.ResolvedOutdoorTemp
+import dev.easytouch.rv.sensors.SensorAutomationController
+import dev.easytouch.rv.sensors.SensorAutomationRule
+import dev.easytouch.rv.sensors.SensorAutomationRuleStatus
 import dev.easytouch.rv.sensors.SensorRole
 import dev.easytouch.rv.sensors.VirtualZoneController
 import dev.easytouch.rv.sensors.VirtualZoneSnapshot
+import dev.easytouch.rv.sensors.ZoneAutomationLock
 import dev.easytouch.rv.sensors.ZoneDriftMonitor
 import dev.easytouch.rv.sensors.ZoneOatSnapshot
 import dev.easytouch.rv.sensors.ZoneVirtualControlConfig
@@ -78,6 +82,7 @@ class DesktopController(
     private val cycleTracker = CycleTelemetryTracker()
     private val autoHeatController = AutoHeatSourceController()
     private val virtualZoneController = VirtualZoneController()
+    private val sensorAutomationController = SensorAutomationController()
     private val driftMonitor = ZoneDriftMonitor()
     private val oatTracker = OatAirflowTracker()
     private val oatSweepCoordinator = OatFanSweepCoordinator()
@@ -88,6 +93,7 @@ class DesktopController(
     private val dismissedAlertIds = ConcurrentHashMap.newKeySet<String>()
 
     @Volatile private var activeCloudTopic: String? = null
+    @Volatile private var activeConnectionStartedAtMs: Long? = null
 
     val thermostats: StateFlow<List<SavedThermostat>> = storage.thermostats
     val preferences: StateFlow<AppPreferences> = storage.preferences
@@ -131,6 +137,12 @@ class DesktopController(
 
     private val _virtualSnapshots = MutableStateFlow<Map<Int, VirtualZoneSnapshot>>(emptyMap())
     val virtualSnapshots: StateFlow<Map<Int, VirtualZoneSnapshot>> = _virtualSnapshots.asStateFlow()
+
+    private val _automationStatuses = MutableStateFlow<List<SensorAutomationRuleStatus>>(emptyList())
+    val automationStatuses: StateFlow<List<SensorAutomationRuleStatus>> = _automationStatuses.asStateFlow()
+
+    private val _zoneAutomationLocks = MutableStateFlow<Map<Int, ZoneAutomationLock>>(emptyMap())
+    val zoneAutomationLocks: StateFlow<Map<Int, ZoneAutomationLock>> = _zoneAutomationLocks.asStateFlow()
 
     private val _activeAlerts = MutableStateFlow<List<ClimateAlert>>(emptyList())
     val activeAlerts: StateFlow<List<ClimateAlert>> = _activeAlerts.asStateFlow()
@@ -206,6 +218,17 @@ class DesktopController(
     private fun currentEffectiveStatus(): ThermostatStatus? =
         coalescer.applyOptimisticOverlay(_rawStatus.value)
 
+    private fun setActiveTransport(next: DesktopActiveTransport) {
+        if (next != DesktopActiveTransport.NONE) {
+            if (activeConnectionStartedAtMs == null) {
+                activeConnectionStartedAtMs = System.currentTimeMillis()
+            }
+        } else {
+            activeConnectionStartedAtMs = null
+        }
+        _activeTransport.value = next
+    }
+
     private fun resetPerThermostatUiState(dev: SavedThermostat?) {
         coalescer.cancelAll()
         _rawStatus.value = dev?.lastStatus
@@ -213,11 +236,15 @@ class DesktopController(
         _extraDataByZone.value = emptyMap()
         _autoHeatDecisions.value = emptyMap()
         _virtualSnapshots.value = emptyMap()
+        _automationStatuses.value = emptyList()
+        _zoneAutomationLocks.value = emptyMap()
         _activeAlerts.value = emptyList()
         _zoneOatSnapshots.value = emptyMap()
         _resolvedOutdoorByZone.value = emptyMap()
         dismissedAlertIds.clear()
+        activeConnectionStartedAtMs = null
         cycleTracker.reset()
+        sensorAutomationController.reset()
         oatTracker.reset()
         oatSweepCoordinator.reset()
     }
@@ -260,6 +287,7 @@ class DesktopController(
                 evalMutex.withLock {
                     autoHeatController.reset()
                     virtualZoneController.reset()
+                    sensorAutomationController.reset()
                     driftMonitor.reset()
                     oatTracker.reset()
                     oatSweepCoordinator.reset()
@@ -277,7 +305,7 @@ class DesktopController(
                     cloudTransport.disconnect()
                     activeCloudTopic = null
                 }
-                _activeTransport.value = DesktopActiveTransport.NONE
+                setActiveTransport(DesktopActiveTransport.NONE)
                 return@withLock
             }
 
@@ -301,10 +329,10 @@ class DesktopController(
             }
 
             if (_activeTransport.value == DesktopActiveTransport.BLE && !bleBridge.connected.value) {
-                _activeTransport.value = DesktopActiveTransport.NONE
+                setActiveTransport(DesktopActiveTransport.NONE)
             }
             if (_activeTransport.value == DesktopActiveTransport.CLOUD && activeCloudTopic == null) {
-                _activeTransport.value = DesktopActiveTransport.NONE
+                setActiveTransport(DesktopActiveTransport.NONE)
             }
 
             connectionJob = scope.launch(Dispatchers.IO) {
@@ -356,7 +384,7 @@ class DesktopController(
                             cloudTransport.disconnect()
                             activeCloudTopic = null
                         }
-                        _activeTransport.value = DesktopActiveTransport.BLE
+                        setActiveTransport(DesktopActiveTransport.BLE)
                         usedBle = true
                         fetchConfigsViaBle(currentDev)
                     } else if (bleBridge.authFailed.value) {
@@ -367,7 +395,7 @@ class DesktopController(
                         cloudTransport.disconnect()
                         activeCloudTopic = null
                     }
-                    _activeTransport.value = DesktopActiveTransport.BLE
+                    setActiveTransport(DesktopActiveTransport.BLE)
                     usedBle = true
                 }
 
@@ -380,7 +408,7 @@ class DesktopController(
                         bleBridge.disconnect()
                         usedBle = false
                         if (_activeTransport.value == DesktopActiveTransport.BLE) {
-                            _activeTransport.value = DesktopActiveTransport.NONE
+                            setActiveTransport(DesktopActiveTransport.NONE)
                         }
                     }
                 }
@@ -399,7 +427,7 @@ class DesktopController(
                     )
                     if (ok) {
                         activeCloudTopic = topic
-                        _activeTransport.value = DesktopActiveTransport.CLOUD
+                        setActiveTransport(DesktopActiveTransport.CLOUD)
                         if (_zoneConfigs.value.isEmpty()) {
                             val cfgs = cloudTransport.fetchZoneConfigs()
                             if (cfgs.isNotEmpty() && storage.activeThermostat()?.id == expectedDevId) {
@@ -413,21 +441,21 @@ class DesktopController(
                             evaluateSmartFeatures()
                         }
                     } else {
-                        _activeTransport.value = DesktopActiveTransport.NONE
+                        setActiveTransport(DesktopActiveTransport.NONE)
                     }
                 } else {
                     if (activeCloudTopic != null) {
                         cloudTransport.disconnect()
                         activeCloudTopic = null
                     }
-                    _activeTransport.value = DesktopActiveTransport.NONE
+                    setActiveTransport(DesktopActiveTransport.NONE)
                 }
             } else if (!usedBle && pref == TransportPreference.BLE_ONLY) {
                 if (activeCloudTopic != null) {
                     cloudTransport.disconnect()
                     activeCloudTopic = null
                 }
-                _activeTransport.value = DesktopActiveTransport.NONE
+                setActiveTransport(DesktopActiveTransport.NONE)
             }
 
             val intervalSec = when (_activeTransport.value) {
@@ -523,6 +551,11 @@ class DesktopController(
         val changes = linkedMapOf<String, Any>("mode" to mode.code)
         if (mode != EasyTouchMode.OFF && mode != EasyTouchMode.ZONE_OFF && currentEffectiveStatus()?.systemPower == false) {
             changes["power"] = 1
+        }
+        val snoozed = sensorAutomationController.notifyUserManualOverride(zoneId, changes.keys, preferences.value.sensorAutomations)
+        if (snoozed.isNotEmpty()) {
+            showBanner("Manual mode — paused ${snoozed.joinToString()} for 15m")
+            requestEvaluateSmartFeatures()
         }
         enqueueChange(zoneId, changes, immediate = true)
     }
@@ -624,6 +657,11 @@ class DesktopController(
             mapOf(fanKey to dev.easytouch.rv.protocol.FanEncoding.sanitizeForWrite(rawValue))
         }
         if (changes.isNotEmpty()) {
+            val snoozed = sensorAutomationController.notifyUserManualOverride(zoneId, changes.keys, preferences.value.sensorAutomations)
+            if (snoozed.isNotEmpty()) {
+                showBanner("Manual fan — paused ${snoozed.joinToString()} for 15m")
+                requestEvaluateSmartFeatures()
+            }
             enqueueChange(zoneId, changes, immediate = true)
         }
     }
@@ -831,6 +869,41 @@ class DesktopController(
         }
     }
 
+    fun upsertSensorAutomation(rule: SensorAutomationRule) {
+        storage.updatePreferences { prefs ->
+            val updated = prefs.sensorAutomations.filterNot { it.id == rule.id } + rule
+            prefs.copy(sensorAutomations = updated)
+        }
+        requestEvaluateSmartFeatures()
+    }
+
+    fun setSensorAutomationEnabled(ruleId: String, enabled: Boolean) {
+        storage.updatePreferences { prefs ->
+            prefs.copy(sensorAutomations = prefs.sensorAutomations.map { if (it.id == ruleId) it.copy(enabled = enabled) else it })
+        }
+        if (enabled) sensorAutomationController.resumeRule(ruleId)
+        requestEvaluateSmartFeatures()
+    }
+
+    fun removeSensorAutomation(ruleId: String) {
+        storage.updatePreferences { prefs ->
+            prefs.copy(sensorAutomations = prefs.sensorAutomations.filterNot { it.id == ruleId })
+        }
+        requestEvaluateSmartFeatures()
+    }
+
+    fun snoozeSensorAutomation(ruleId: String, minutes: Int = 15) {
+        sensorAutomationController.snoozeRule(ruleId, minutes)
+        showBanner("Paused automation for ${minutes}m")
+        requestEvaluateSmartFeatures()
+    }
+
+    fun resumeSensorAutomation(ruleId: String) {
+        sensorAutomationController.resumeRule(ruleId)
+        showBanner("Resumed automation")
+        requestEvaluateSmartFeatures()
+    }
+
     fun updateDriftAlertConfig(cfg: DriftAlertConfig) {
         storage.updatePreferences { it.copy(driftAlertConfig = cfg) }
         requestEvaluateSmartFeatures()
@@ -915,9 +988,38 @@ class DesktopController(
             }
         val btExteriorTempF: Double? = exteriorBtTemps.takeIf { it.isNotEmpty() }?.average()
 
-        // Tick per-zone OAT fan sweep state machine
+        val connected = _activeTransport.value != DesktopActiveTransport.NONE
+        val connStart = if (connected) activeConnectionStartedAtMs else null
         val modelPrefix = status.modelPrefix.ifBlank { active.modelPrefix }
-        if (_activeTransport.value != DesktopActiveTransport.NONE) {
+
+        // Evaluate sensor automations first so VirtualZoneController and OAT sweeps yield cleanly
+        val autoOut = sensorAutomationController.evaluate(
+            status = status,
+            zoneConfigs = _zoneConfigs.value,
+            modelPrefix = modelPrefix,
+            rules = prefs.sensorAutomations,
+            assignedSensors = prefs.assignedSensors,
+            readingsByMac = readingsMap,
+            staleTimeoutMs = staleMs,
+            useCelsius = prefs.useCelsius,
+            radonUsePciL = prefs.driftAlertConfig.radonUsePciL,
+            isThermostatConnected = connected,
+            activeConnectionStartedAtMs = connStart,
+        )
+        _automationStatuses.value = autoOut.ruleStatuses
+        _zoneAutomationLocks.value = autoOut.zoneLocks
+        if (connected) {
+            for ((zId, changes) in autoOut.changesByZone) {
+                if (changes.isNotEmpty()) {
+                    val desc = autoOut.zoneLocks[zId]?.summary ?: "Restore prior state"
+                    logger.i(LogCategory.ARBITER, "Sensor automation Z${zId + 1} -> $changes ($desc)")
+                    enqueueChange(zId, changes, immediate = true)
+                }
+            }
+        }
+
+        // Tick per-zone OAT fan sweep state machine
+        if (connected) {
             val action = oatSweepCoordinator.tick(
                 status = status,
                 zoneConfigs = _zoneConfigs.value,
@@ -925,6 +1027,7 @@ class DesktopController(
                 oatSnapshots = _zoneOatSnapshots.value,
                 config = oatCfg,
                 hasBtExterior = btExteriorTempF != null,
+                lockedZoneIds = autoOut.zoneLocks.keys,
             )
             when (action) {
                 is OatSweepAction.StartSweep -> {
@@ -987,6 +1090,9 @@ class DesktopController(
                 exteriorOatStagnant = resolvedOutdoor.isStagnant,
                 systemPower = status.systemPower,
                 autoModeDeadbandF = prefs.autoModeDeadbandF,
+                isThermostatConnected = connected,
+                activeConnectionStartedAtMs = connStart,
+                automationLock = autoOut.zoneLocks[zoneId],
             )
             nextSnapshots[zoneId] = vOut.snapshot
             if (vOut.changesToSend.isNotEmpty() && _activeTransport.value != DesktopActiveTransport.NONE) {

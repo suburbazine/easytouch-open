@@ -270,7 +270,7 @@ class ZoneDriftMonitor(
                 severity = AlertSeverity.WARNING,
                 zoneId = zone.zoneId,
                 title = "$zoneName BT Sensor Offline",
-                message = "No BLE broadcast for ${config.staleSensorMinutes}+ min — fell back safely to wall thermostat sensor.",
+                message = "No BLE broadcast for ${config.staleSensorMinutes}+ min while connected — fell back safely to wall thermostat sensor.",
                 detectedAtMs = now,
             )
         }

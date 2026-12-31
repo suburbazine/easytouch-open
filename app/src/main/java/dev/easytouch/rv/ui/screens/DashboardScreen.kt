@@ -15,6 +15,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.BluetoothSearching
+import androidx.compose.material.icons.rounded.Air
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.ErrorOutline
@@ -42,6 +43,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import dev.easytouch.rv.mob.MobRole
 import dev.easytouch.rv.sensors.AlertSeverity
+import dev.easytouch.rv.sensors.AutomationRuleState
 import dev.easytouch.rv.ui.ThermostatUiState
 import dev.easytouch.rv.ui.ThermostatViewModel
 import dev.easytouch.rv.ui.components.ConnectionStatusBar
@@ -50,6 +52,7 @@ import dev.easytouch.rv.ui.components.TemperatureDialCard
 import dev.easytouch.rv.ui.components.ZoneStrip
 import dev.easytouch.rv.ui.theme.BleEmerald
 import dev.easytouch.rv.ui.theme.CloudViolet
+import dev.easytouch.rv.ui.theme.CoolCyan
 import dev.easytouch.rv.ui.theme.FaultRed
 import dev.easytouch.rv.ui.theme.WarnGold
 
@@ -239,6 +242,59 @@ fun DashboardScreen(
                         enabled = passcodeDraft.isNotEmpty(),
                     ) {
                         Text("Save Passcode & Reconnect")
+                    }
+                }
+            }
+        }
+
+        // Active Sensor Automation Banner (e.g. CO₂ Mitigation Fan, Radon Vent, Dehumidify)
+        val activeAutomations = state.automationRuleStatuses.filter { it.state == AutomationRuleState.ACTIVE }
+        if (activeAutomations.isNotEmpty()) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = CoolCyan.copy(alpha = 0.16f),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    for (ruleSt in activeAutomations) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f).padding(end = 8.dp),
+                            ) {
+                                Icon(Icons.Rounded.Air, contentDescription = null, tint = CoolCyan)
+                                Spacer(Modifier.width(8.dp))
+                                Column {
+                                    Text(
+                                        text = ruleSt.ruleName,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = CoolCyan,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                    val zonesLabel = if (ruleSt.affectedZoneIds.isEmpty()) {
+                                        ""
+                                    } else {
+                                        " · " + ruleSt.affectedZoneIds.joinToString(", ") { activeDevice.zoneLabel(it) }
+                                    }
+                                    Text(
+                                        text = "${ruleSt.summary}$zonesLabel",
+                                        style = MaterialTheme.typography.bodySmall,
+                                    )
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = { viewModel.snoozeSensorAutomation(ruleSt.ruleId, 15) },
+                            ) {
+                                Text("Pause 15m")
+                            }
+                        }
                     }
                 }
             }

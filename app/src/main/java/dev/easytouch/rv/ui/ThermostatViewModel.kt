@@ -32,8 +32,11 @@ import dev.easytouch.rv.sensors.ClimateAlert
 import dev.easytouch.rv.sensors.DriftAlertConfig
 import dev.easytouch.rv.sensors.OatAirflowConfig
 import dev.easytouch.rv.sensors.ResolvedOutdoorTemp
+import dev.easytouch.rv.sensors.SensorAutomationRule
+import dev.easytouch.rv.sensors.SensorAutomationRuleStatus
 import dev.easytouch.rv.sensors.SensorRole
 import dev.easytouch.rv.sensors.VirtualZoneSnapshot
+import dev.easytouch.rv.sensors.ZoneAutomationLock
 import dev.easytouch.rv.sensors.ZoneOatSnapshot
 import dev.easytouch.rv.sensors.ZoneVirtualControlConfig
 import dev.easytouch.rv.transport.ActiveRoute
@@ -74,6 +77,8 @@ data class ThermostatUiState(
     val btSensorReadings: Map<String, BtSensorReading> = emptyMap(),
     val isSensorScannerActive: Boolean = false,
     val virtualZoneSnapshots: Map<Int, VirtualZoneSnapshot> = emptyMap(),
+    val automationRuleStatuses: List<SensorAutomationRuleStatus> = emptyList(),
+    val zoneAutomationLocks: Map<Int, ZoneAutomationLock> = emptyMap(),
     val activeAlerts: List<ClimateAlert> = emptyList(),
     val zoneOatSnapshots: Map<Int, ZoneOatSnapshot> = emptyMap(),
     val resolvedOutdoorByZone: Map<Int, ResolvedOutdoorTemp> = emptyMap(),
@@ -231,6 +236,8 @@ class ThermostatViewModel(application: Application) : AndroidViewModel(applicati
         val btSensors: Map<String, BtSensorReading>,
         val sensorScanActive: Boolean,
         val virtuals: Map<Int, VirtualZoneSnapshot>,
+        val automationStatuses: List<SensorAutomationRuleStatus>,
+        val zoneAutomationLocks: Map<Int, ZoneAutomationLock>,
         val alerts: List<ClimateAlert>,
         val zoneOats: Map<Int, ZoneOatSnapshot>,
         val resolvedOutdoors: Map<Int, ResolvedOutdoorTemp>,
@@ -252,7 +259,11 @@ class ThermostatViewModel(application: Application) : AndroidViewModel(applicati
             arbiter.activeAlerts,
             arbiter.mobSnapshot,
         ) { r, l, v, al, mob -> arrayOf<Any>(r, l, v, al, mob) },
-    ) { left, right ->
+        combine(
+            arbiter.automationStatuses,
+            arbiter.zoneAutomationLocks,
+        ) { st, locks -> st to locks },
+    ) { left, right, autoPair ->
         @Suppress("UNCHECKED_CAST")
         TelemetryBundle(
             extraByZone = left[0] as Map<Int, ExtraData>,
@@ -265,6 +276,8 @@ class ThermostatViewModel(application: Application) : AndroidViewModel(applicati
             virtuals = right[2] as Map<Int, VirtualZoneSnapshot>,
             alerts = right[3] as List<ClimateAlert>,
             mob = right[4] as MobSnapshot,
+            automationStatuses = autoPair.first,
+            zoneAutomationLocks = autoPair.second,
         )
     }
 
@@ -291,6 +304,8 @@ class ThermostatViewModel(application: Application) : AndroidViewModel(applicati
             btSensorReadings = tele.btSensors,
             isSensorScannerActive = tele.sensorScanActive,
             virtualZoneSnapshots = tele.virtuals,
+            automationRuleStatuses = tele.automationStatuses,
+            zoneAutomationLocks = tele.zoneAutomationLocks,
             activeAlerts = tele.alerts,
             zoneOatSnapshots = tele.zoneOats,
             resolvedOutdoorByZone = tele.resolvedOutdoors,
@@ -337,6 +352,8 @@ class ThermostatViewModel(application: Application) : AndroidViewModel(applicati
                 btSensorReadings = envScanner.readings.value,
                 isSensorScannerActive = envScanner.isListening.value,
                 virtualZoneSnapshots = arbiter.virtualSnapshots.value,
+                automationRuleStatuses = arbiter.automationStatuses.value,
+                zoneAutomationLocks = arbiter.zoneAutomationLocks.value,
                 activeAlerts = arbiter.activeAlerts.value,
                 zoneOatSnapshots = arbiter.zoneOatSnapshots.value,
                 resolvedOutdoorByZone = arbiter.resolvedOutdoorByZone.value,
@@ -629,6 +646,10 @@ class ThermostatViewModel(application: Application) : AndroidViewModel(applicati
 
         if (category == ModeCategory.OFF) {
             // Zone Off only — never send system-wide power:0 here!
+            val snoozed = arbiter.notifyUserManualControl(zone.zoneId, setOf("mode"))
+            if (snoozed.isNotEmpty()) {
+                postSnackbar("Manual Off — paused ${snoozed.joinToString()} for 15m")
+            }
             arbiter.enqueueChange(zone.zoneId, mapOf("mode" to EasyTouchMode.OFF.code), immediate = true)
             return
         }
@@ -663,6 +684,10 @@ class ThermostatViewModel(application: Application) : AndroidViewModel(applicati
         if (status.systemPower == false) {
             changes["power"] = 1
         }
+        val snoozed = arbiter.notifyUserManualControl(zone.zoneId, changes.keys)
+        if (snoozed.isNotEmpty()) {
+            postSnackbar("Manual mode — paused ${snoozed.joinToString()} for 15m")
+        }
         arbiter.enqueueChange(zone.zoneId, changes, immediate = true)
     }
 
@@ -683,6 +708,10 @@ class ThermostatViewModel(application: Application) : AndroidViewModel(applicati
         }
         val changes = linkedMapOf<String, Any>("mode" to targetCode)
         if (status.systemPower == false) changes["power"] = 1
+        val snoozed = arbiter.notifyUserManualControl(zone.zoneId, changes.keys)
+        if (snoozed.isNotEmpty()) {
+            postSnackbar("Manual heat source — paused ${snoozed.joinToString()} for 15m")
+        }
         arbiter.enqueueChange(zone.zoneId, changes, immediate = true)
     }
 
@@ -850,6 +879,43 @@ class ThermostatViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
+    fun upsertSensorAutomation(rule: SensorAutomationRule) {
+        repo.updatePreferences { prefs ->
+            val updated = prefs.sensorAutomations.filterNot { it.id == rule.id } + rule
+            prefs.copy(sensorAutomations = updated)
+        }
+        if (rule.enabled && repo.preferences.value.assignedSensors.isNotEmpty()) {
+            envScanner.startListening(highDuty = false)
+        }
+        arbiter.reevaluateVirtualZonesNow()
+        postSnackbar("Saved automation: ${rule.name}")
+    }
+
+    fun setSensorAutomationEnabled(ruleId: String, enabled: Boolean) {
+        repo.updatePreferences { prefs ->
+            val updated = prefs.sensorAutomations.map { if (it.id == ruleId) it.copy(enabled = enabled) else it }
+            prefs.copy(sensorAutomations = updated)
+        }
+        if (enabled) arbiter.resumeAutomationRule(ruleId) else arbiter.reevaluateVirtualZonesNow()
+    }
+
+    fun removeSensorAutomation(ruleId: String) {
+        repo.updatePreferences { prefs ->
+            prefs.copy(sensorAutomations = prefs.sensorAutomations.filterNot { it.id == ruleId })
+        }
+        arbiter.reevaluateVirtualZonesNow()
+    }
+
+    fun snoozeSensorAutomation(ruleId: String, minutes: Int = 15) {
+        arbiter.snoozeAutomationRule(ruleId, minutes)
+        postSnackbar("Paused automation for ${minutes}m")
+    }
+
+    fun resumeSensorAutomation(ruleId: String) {
+        arbiter.resumeAutomationRule(ruleId)
+        postSnackbar("Resumed automation")
+    }
+
     fun updateDriftAlertConfig(transform: (DriftAlertConfig) -> DriftAlertConfig) {
         repo.updatePreferences { it.copy(driftAlertConfig = transform(it.driftAlertConfig)) }
         arbiter.reevaluateVirtualZonesNow()
@@ -865,6 +931,10 @@ class ThermostatViewModel(application: Application) : AndroidViewModel(applicati
         val prefix = status.modelPrefix.ifBlank { active?.modelPrefix.orEmpty() }
         val changes = FanEncoding.buildFanChanges(zone.modeNum, cfg, prefix, option.rawValue)
         if (changes.isNotEmpty()) {
+            val snoozed = arbiter.notifyUserManualControl(zone.zoneId, changes.keys)
+            if (snoozed.isNotEmpty()) {
+                postSnackbar("Manual fan — paused ${snoozed.joinToString()} for 15m")
+            }
             arbiter.enqueueChange(zone.zoneId, changes, immediate = true)
         }
     }

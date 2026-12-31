@@ -32,9 +32,12 @@ import dev.easytouch.rv.sensors.OatAirflowTracker
 import dev.easytouch.rv.sensors.OatFanSweepCoordinator
 import dev.easytouch.rv.sensors.OatSweepAction
 import dev.easytouch.rv.sensors.ResolvedOutdoorTemp
+import dev.easytouch.rv.sensors.SensorAutomationController
+import dev.easytouch.rv.sensors.SensorAutomationRuleStatus
 import dev.easytouch.rv.sensors.SensorRole
 import dev.easytouch.rv.sensors.VirtualZoneController
 import dev.easytouch.rv.sensors.VirtualZoneSnapshot
+import dev.easytouch.rv.sensors.ZoneAutomationLock
 import dev.easytouch.rv.sensors.ZoneDriftMonitor
 import dev.easytouch.rv.sensors.ZoneOatSnapshot
 import kotlinx.coroutines.CoroutineScope
@@ -112,6 +115,7 @@ class DualTransportArbiter(
     val cycleTracker = CycleTelemetryTracker()
     val autoHeatController = AutoHeatSourceController()
     val virtualZoneController = VirtualZoneController()
+    val sensorAutomationController = SensorAutomationController()
     val driftMonitor = ZoneDriftMonitor()
     val oatTracker = OatAirflowTracker()
     val oatSweepCoordinator = OatFanSweepCoordinator()
@@ -122,6 +126,12 @@ class DualTransportArbiter(
 
     private val _virtualSnapshots = MutableStateFlow<Map<Int, VirtualZoneSnapshot>>(emptyMap())
     val virtualSnapshots: StateFlow<Map<Int, VirtualZoneSnapshot>> = _virtualSnapshots.asStateFlow()
+
+    private val _automationStatuses = MutableStateFlow<List<SensorAutomationRuleStatus>>(emptyList())
+    val automationStatuses: StateFlow<List<SensorAutomationRuleStatus>> = _automationStatuses.asStateFlow()
+
+    private val _zoneAutomationLocks = MutableStateFlow<Map<Int, ZoneAutomationLock>>(emptyMap())
+    val zoneAutomationLocks: StateFlow<Map<Int, ZoneAutomationLock>> = _zoneAutomationLocks.asStateFlow()
 
     private val _activeAlerts = MutableStateFlow<List<ClimateAlert>>(emptyList())
     val activeAlerts: StateFlow<List<ClimateAlert>> = _activeAlerts.asStateFlow()
@@ -152,6 +162,8 @@ class DualTransportArbiter(
     @Volatile private var connectedCloudTopic: String? = null
     @Volatile private var supervisorStarting: Boolean = false
     @Volatile private var pausedInBackground: Boolean = false
+    @Volatile private var activeConnectionStartedAtMs: Long? = null
+    @Volatile private var lastActiveRouteForConnClock: ActiveRoute = ActiveRoute.NONE
 
     private var supervisorJob: Job? = null
     private var backgroundGraceJob: Job? = null
@@ -381,6 +393,7 @@ class DualTransportArbiter(
                 prevJob?.cancelAndJoin()
 
                 cancelSweepAndRestoreBeforeDisconnect()
+                restoreAutomationZonesBeforeDisconnect()
                 restoreIdleVirtualZonesBeforeDisconnect()
                 withTimeoutOrNull(2_500L) { coalescer.flushNow() }
                 coalescer.cancelAll()
@@ -414,6 +427,27 @@ class DualTransportArbiter(
             logger.i(LogCategory.ARBITER, "Restoring prior mode on Z${restore.zoneId + 1} before disconnect (canceled active OAT sweep)")
             sendRawChange(EasyTouchCodec.buildChange(restore.zoneId, restore.changes))
         }
+    }
+
+    private suspend fun restoreAutomationZonesBeforeDisconnect() {
+        val activeDev = repository.activeThermostat() ?: return
+        val curStatus = _liveStatus.value ?: return
+        if (effectiveRoute() == ActiveRoute.NONE) return
+        val modelPrefix = curStatus.modelPrefix.ifBlank { activeDev.modelPrefix }
+        val restores = evalMutex.withLock {
+            sensorAutomationController.buildDisconnectRestoreChanges(
+                status = curStatus,
+                zoneConfigs = _zoneConfigs.value,
+                modelPrefix = modelPrefix,
+            )
+        }
+        for ((zId, changes) in restores) {
+            if (changes.isNotEmpty()) {
+                logger.i(LogCategory.ARBITER, "Restoring sensor automation override $changes on Z${zId + 1} before release")
+                sendRawChange(EasyTouchCodec.buildChange(zId, changes))
+            }
+        }
+        _zoneAutomationLocks.value = emptyMap()
     }
 
     private suspend fun restoreIdleVirtualZonesBeforeDisconnect() {
@@ -457,12 +491,16 @@ class DualTransportArbiter(
             _extraDataByZone.value = emptyMap()
             _autoHeatDecisions.value = emptyMap()
             _virtualSnapshots.value = emptyMap()
+            _automationStatuses.value = emptyList()
+            _zoneAutomationLocks.value = emptyMap()
             _activeAlerts.value = emptyList()
             _zoneOatSnapshots.value = emptyMap()
             _resolvedOutdoorByZone.value = emptyMap()
             dismissedAlertTimestamps.clear()
+            activeConnectionStartedAtMs = null
             cycleTracker.reset()
             virtualZoneController.reset()
+            sensorAutomationController.reset()
             driftMonitor.reset()
             autoHeatController.reset()
             oatTracker.reset()
@@ -567,6 +605,7 @@ class DualTransportArbiter(
         pausedInBackground = false
         cancelBackgroundGraceJob()
         virtualZoneController.markWarmupStart()
+        sensorAutomationController.markWarmupStart()
         refreshMobContext()
         val device = repository.activeThermostat() ?: return
         if (!isSupervisorRunning()) {
@@ -600,7 +639,10 @@ class DualTransportArbiter(
                     // 1. Cancel any active OAT fan sweep & restore prior mode so fan never stays stuck ON
                     cancelSweepAndRestoreBeforeDisconnect()
 
-                    // 2. Restore virtual BT offsets back to true targets ONLY for idle zones
+                    // 2. Restore sensor automation fan/mode overrides cleanly before releasing BLE/Cloud
+                    restoreAutomationZonesBeforeDisconnect()
+
+                    // 3. Restore virtual BT offsets back to true targets ONLY for idle zones
                     restoreIdleVirtualZonesBeforeDisconnect()
 
                     // 3. Flush queued user edits cleanly before releasing BLE/Cloud
@@ -1003,6 +1045,11 @@ class DualTransportArbiter(
         }
         onStatusPublished(device, overlaid ?: status)
 
+        // Ensure activeConnectionStartedAtMs is initialized before evaluating sensor offline timers
+        if (effectiveRoute() != ActiveRoute.NONE && activeConnectionStartedAtMs == null) {
+            activeConnectionStartedAtMs = System.currentTimeMillis()
+        }
+
         cycleTracker.record(status)
         val oatCfg = repository.preferences.value.oatAirflowConfig
         _zoneOatSnapshots.value = oatTracker.recordStatus(
@@ -1011,9 +1058,10 @@ class DualTransportArbiter(
             activeSweepZoneId = oatSweepCoordinator.activeZoneId,
             activeSweepRemainingSec = oatSweepCoordinator.remainingSeconds(),
         )
-        tickOatSweepLocked(device, status)
+        val zoneLocks = evaluateSensorAutomationsLocked(device, status)
+        tickOatSweepLocked(device, status, lockedZoneIds = zoneLocks.keys)
         updateResolvedOutdoorLocked(status)
-        evaluateBtSensorsAndAlertsLocked(device, status)
+        evaluateBtSensorsAndAlertsLocked(device, status, zoneLocks = zoneLocks)
         evaluateAutoHeatCutoffLocked(device, status)
     }
 
@@ -1057,7 +1105,11 @@ class DualTransportArbiter(
         }
     }
 
-    private fun tickOatSweepLocked(device: SavedThermostat, status: ThermostatStatus) {
+    private fun tickOatSweepLocked(
+        device: SavedThermostat,
+        status: ThermostatStatus,
+        lockedZoneIds: Set<Int> = _zoneAutomationLocks.value.keys,
+    ) {
         if (effectiveRoute() == ActiveRoute.NONE) return
         val prefs = repository.preferences.value
         val hasBtExt = resolveBtExteriorTempF() != null
@@ -1069,6 +1121,7 @@ class DualTransportArbiter(
             oatSnapshots = _zoneOatSnapshots.value,
             config = prefs.oatAirflowConfig,
             hasBtExterior = hasBtExt,
+            lockedZoneIds = lockedZoneIds,
         )
         when (action) {
             is OatSweepAction.StartSweep -> {
@@ -1153,6 +1206,26 @@ class DualTransportArbiter(
         _activeAlerts.update { list -> list.filterNot { it.id == alertId } }
     }
 
+    fun snoozeAutomationRule(ruleId: String, minutes: Int = 15) {
+        sensorAutomationController.snoozeRule(ruleId, minutes)
+        reevaluateVirtualZonesNow()
+    }
+
+    fun resumeAutomationRule(ruleId: String) {
+        sensorAutomationController.resumeRule(ruleId)
+        reevaluateVirtualZonesNow()
+    }
+
+    fun notifyUserManualControl(zoneId: Int, changedKeys: Set<String>): List<String> {
+        val rules = repository.preferences.value.sensorAutomations
+        val snoozed = sensorAutomationController.notifyUserManualOverride(zoneId, changedKeys, rules)
+        if (snoozed.isNotEmpty()) {
+            logger.i(LogCategory.ARBITER, "Manual change on Z${zoneId + 1} auto-paused automation(s): ${snoozed.joinToString()}")
+            reevaluateVirtualZonesNow()
+        }
+        return snoozed
+    }
+
     fun reevaluateVirtualZonesNow() {
         scope.launch {
             evalMutex.withLock {
@@ -1163,8 +1236,9 @@ class DualTransportArbiter(
                     activeSweepZoneId = oatSweepCoordinator.activeZoneId,
                     activeSweepRemainingSec = oatSweepCoordinator.remainingSeconds(),
                 )
+                val zoneLocks = evaluateSensorAutomationsLocked(device, status)
                 updateResolvedOutdoorLocked(status)
-                evaluateBtSensorsAndAlertsLocked(device, status)
+                evaluateBtSensorsAndAlertsLocked(device, status, zoneLocks = zoneLocks)
                 evaluateAutoHeatCutoffLocked(device, status)
             }
         }
@@ -1204,7 +1278,50 @@ class DualTransportArbiter(
         _resolvedOutdoorByZone.value = map
     }
 
-    private fun evaluateBtSensorsAndAlertsLocked(device: SavedThermostat, status: ThermostatStatus) {
+    private fun evaluateSensorAutomationsLocked(
+        device: SavedThermostat,
+        status: ThermostatStatus,
+    ): Map<Int, ZoneAutomationLock> {
+        val prefs = repository.preferences.value
+        val readings = envSensorScanner?.readings?.value.orEmpty()
+        val staleMs = prefs.driftAlertConfig.staleSensorMinutes.coerceIn(1, 60) * 60_000L
+        val modelPrefix = status.modelPrefix.ifBlank { device.modelPrefix }
+        val connected = effectiveRoute() != ActiveRoute.NONE
+        val connStart = if (connected) activeConnectionStartedAtMs else null
+
+        val out = sensorAutomationController.evaluate(
+            status = status,
+            zoneConfigs = _zoneConfigs.value,
+            modelPrefix = modelPrefix,
+            rules = prefs.sensorAutomations,
+            assignedSensors = prefs.assignedSensors,
+            readingsByMac = readings,
+            staleTimeoutMs = staleMs,
+            useCelsius = prefs.useCelsius,
+            radonUsePciL = prefs.driftAlertConfig.radonUsePciL,
+            isThermostatConnected = connected,
+            activeConnectionStartedAtMs = connStart,
+        )
+        _automationStatuses.value = out.ruleStatuses
+        _zoneAutomationLocks.value = out.zoneLocks
+
+        if (connected) {
+            for ((zoneId, changes) in out.changesByZone) {
+                if (changes.isNotEmpty()) {
+                    val desc = out.zoneLocks[zoneId]?.summary ?: "Restore prior state"
+                    logger.i(LogCategory.ARBITER, "Sensor automation Z${zoneId + 1} -> $changes ($desc)")
+                    enqueueChange(zoneId, changes, immediate = true)
+                }
+            }
+        }
+        return out.zoneLocks
+    }
+
+    private fun evaluateBtSensorsAndAlertsLocked(
+        device: SavedThermostat,
+        status: ThermostatStatus,
+        zoneLocks: Map<Int, ZoneAutomationLock> = _zoneAutomationLocks.value,
+    ) {
         val evalStartedMs = System.currentTimeMillis()
         val prefs = repository.preferences.value
         val readings = envSensorScanner?.readings?.value.orEmpty()
@@ -1212,6 +1329,8 @@ class DualTransportArbiter(
         val staleMs = alertCfg.staleSensorMinutes.coerceIn(1, 60) * 60_000L
         val resolvedByZone = _resolvedOutdoorByZone.value
         val modelPrefix = status.modelPrefix.ifBlank { device.modelPrefix }
+        val connected = effectiveRoute() != ActiveRoute.NONE
+        val connStart = if (connected) activeConnectionStartedAtMs else null
 
         val nextVirtuals = linkedMapOf<Int, VirtualZoneSnapshot>()
         val allAlerts = mutableListOf<ClimateAlert>()
@@ -1240,6 +1359,9 @@ class DualTransportArbiter(
                 exteriorOatStagnant = resolvedOutdoor?.isStagnant == true,
                 systemPower = status.systemPower,
                 autoModeDeadbandF = prefs.autoModeDeadbandF,
+                isThermostatConnected = connected,
+                activeConnectionStartedAtMs = connStart,
+                automationLock = zoneLocks[zoneId],
             )
             if (assignedForZone.isNotEmpty() || vCfg.enabled) {
                 nextVirtuals[zoneId] = vOut.snapshot
@@ -1393,6 +1515,17 @@ class DualTransportArbiter(
                 cloudState is CloudConnectionState.Connected -> ActiveRoute.CLOUD
                 else -> ActiveRoute.NONE
             }
+
+            // Track active thermostat connection start time so sensor offline duration
+            // is strictly computed from the active connection window (reset on connect or route handoff)
+            if (route != ActiveRoute.NONE) {
+                if (activeConnectionStartedAtMs == null || lastActiveRouteForConnClock != route) {
+                    activeConnectionStartedAtMs = System.currentTimeMillis()
+                }
+            } else {
+                activeConnectionStartedAtMs = null
+            }
+            lastActiveRouteForConnClock = route
 
             if (pausedInBackground && route == ActiveRoute.NONE) {
                 return@update cur.copy(

@@ -90,8 +90,11 @@ import dev.easytouch.rv.protocol.HvacActiveState
 import dev.easytouch.rv.protocol.ModeCategory
 import dev.easytouch.rv.sensors.AlertSeverity
 import dev.easytouch.rv.sensors.AssignedBtSensor
+import dev.easytouch.rv.sensors.AutomationActionType
+import dev.easytouch.rv.sensors.AutomationRuleState
 import dev.easytouch.rv.sensors.BtSensorReading
 import dev.easytouch.rv.sensors.MultiSensorAggregation
+import dev.easytouch.rv.sensors.SensorAutomationPresets
 import dev.easytouch.rv.sensors.SensorRole
 import dev.easytouch.rv.sensors.ThermalMath
 import kotlin.math.roundToInt
@@ -716,6 +719,7 @@ private fun SensorsScreen(controller: DesktopController) {
     val thermostats by controller.thermostats.collectAsState()
     val alerts by controller.activeAlerts.collectAsState()
     val snapshots by controller.virtualSnapshots.collectAsState()
+    val automationStatuses by controller.automationStatuses.collectAsState()
 
     val activeDev = thermostats.firstOrNull { it.id == prefs.activeThermostatId } ?: thermostats.firstOrNull()
     val activeZoneId = prefs.activeZoneId
@@ -938,6 +942,116 @@ private fun SensorsScreen(controller: DesktopController) {
                                 },
                                 valueRange = 2f..10f,
                             )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Sensor-Driven System Automations Card (CO₂ / Radon / Humidity / Temp -> Fan / Dry / Mode)
+        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+            Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Sensor-Driven System Rules (CO₂ / Radon / Humidity)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        Text(
+                            "Automatically ramp roof A/C fan speed Low → High as CO₂ or Radon climbs toward warning, dehumidify on high humidity, or trigger protective HVAC modes — restoring prior state when cleared.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = {
+                        controller.upsertSensorAutomation(
+                            SensorAutomationPresets.co2MitigationFan(warningPpm = prefs.driftAlertConfig.highCo2Ppm),
+                        )
+                    }) { Text("+ CO₂ Mitigation Fan (Low → High)") }
+                    OutlinedButton(onClick = {
+                        controller.upsertSensorAutomation(
+                            SensorAutomationPresets.radonVentilationFan(
+                                warningBqM3 = prefs.driftAlertConfig.radonWarningBqM3,
+                                criticalBqM3 = prefs.driftAlertConfig.radonCriticalBqM3,
+                            ),
+                        )
+                    }) { Text("+ Radon Ventilation Fan") }
+                    OutlinedButton(onClick = {
+                        controller.upsertSensorAutomation(SensorAutomationPresets.humidityDehumidify())
+                    }) { Text("+ High Humidity Dehumidify") }
+                    OutlinedButton(onClick = {
+                        controller.upsertSensorAutomation(
+                            SensorAutomationPresets.overheatSafetyCool(triggerTempF = prefs.driftAlertConfig.overheatAlertF.toDouble()),
+                        )
+                    }) { Text("+ Overheat Emergency Cool") }
+                }
+
+                val stById = automationStatuses.associateBy { it.ruleId }
+                if (prefs.sensorAutomations.isEmpty()) {
+                    Text(
+                        "No sensor automation rules configured yet. Use a preset button above to add one.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    prefs.sensorAutomations.forEach { rule ->
+                        val st = stById[rule.id]
+                        val statusColor = when (st?.state) {
+                            AutomationRuleState.ACTIVE -> CoolCyan
+                            AutomationRuleState.SNOOZED, AutomationRuleState.NO_SENSOR -> WarnGold
+                            AutomationRuleState.MONITORING -> BleEmerald
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            shape = RoundedCornerShape(10.dp),
+                            border = if (st?.state == AutomationRuleState.ACTIVE) BorderStroke(1.dp, CoolCyan) else null,
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        Text(rule.name, fontWeight = FontWeight.SemiBold)
+                                        PillChip(rule.action.shortLabel, CoolCyan.copy(alpha = 0.18f), CoolCyan)
+                                        if (st != null) {
+                                            PillChip(st.state.label, statusColor.copy(alpha = 0.18f), statusColor)
+                                        }
+                                    }
+                                    val startStr = rule.formatValue(rule.startThreshold, prefs.useCelsius, prefs.driftAlertConfig.radonUsePciL)
+                                    val highStr = rule.formatValue(rule.highThreshold, prefs.useCelsius, prefs.driftAlertConfig.radonUsePciL)
+                                    val clearStr = rule.formatValue(rule.clearThreshold(), prefs.useCelsius, prefs.driftAlertConfig.radonUsePciL)
+                                    val detail = if (rule.action == AutomationActionType.VARIABLE_FAN || rule.action == AutomationActionType.FAN_ONLY_VENT) {
+                                        "Low $startStr → High $highStr · Clear $clearStr"
+                                    } else {
+                                        "Trigger $startStr · Clear $clearStr"
+                                    }
+                                    Text(
+                                        st?.summary?.let { "$it  ·  $detail" } ?: detail,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    when (st?.state) {
+                                        AutomationRuleState.ACTIVE -> OutlinedButton(onClick = { controller.snoozeSensorAutomation(rule.id, 15) }) {
+                                            Text("Pause 15m")
+                                        }
+                                        AutomationRuleState.SNOOZED -> Button(onClick = { controller.resumeSensorAutomation(rule.id) }) {
+                                            Text("Resume")
+                                        }
+                                        else -> Unit
+                                    }
+                                    Switch(
+                                        checked = rule.enabled,
+                                        onCheckedChange = { on -> controller.setSensorAutomationEnabled(rule.id, on) },
+                                    )
+                                    IconButton(onClick = { controller.removeSensorAutomation(rule.id) }) {
+                                        Icon(Icons.Rounded.Delete, "Remove rule")
+                                    }
+                                }
+                            }
                         }
                     }
                 }
